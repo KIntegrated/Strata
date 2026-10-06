@@ -45,7 +45,10 @@ cmake --build build-906 --target strata -j12     # 135 steps, 70 s with a warm c
 cmake --build build-906 -j12                     # all 172 targets, +40 s
 ```
 
-Scripts kept in `/local/tmp/strata906/` (`build_strata.sh`, `build_all.sh`, `ctest906.sh`); their logs next to them.
+Scripts kept in `/local/tmp/strata906/` (persists across reboots, unlike `/tmp`): `build_strata.sh`, `build_all.sh`,
+`ctest906.sh`, `copy_model.sh` (NFS -> local SSD, with the sha256 check), `prepare_model.sh` (pack + MTP),
+`strata-iq3_s.json` (server config for this box, everything under `/biglocal/strata/`), `serve.sh` (detached start).
+Their logs sit next to them.
 Configure is clean; the compile is warning-noisy (`hipError_t` discarded, `%llu` vs `uint64_t` in `weights.cpp`)
 but has no errors. No Docker: the host ROCm 7.14 already carries the gfx906 rocBLAS kernels, so the community
 image `mixa3607/rocm-gfx906:7.14-complete` was not needed.
@@ -69,7 +72,7 @@ image `mixa3607/rocm-gfx906:7.14-complete` was not needed.
 |---|---|
 | `expert_cache_segmented_test` | `--vram-elastic` is CUDA-only on HIP (commit `005f7c7`); the test should exit 77 (its skip code) instead of failing |
 | `verify_parity` | calls `argmax_rows`, which is compiled out for HIP (`#if !defined(__HIPCC__)`, `argmax_rows_wanted()` is false there); the stub prints "not built for this backend" and exits 1 - the test has no HIP guard |
-| `gr_parity` | one check fails: `QFUSE: T=1 rep 0: q8_1 bytes differ` - the fused GR read's own q8_1 image is not bitwise the `native_quantize_q8_1` bytes on gfx906. `STRATA_QFUSE` is off by default here (only gfx1151 turns it on), so the engine does not take that path; still a real parity gap worth reporting |
+| `gr_parity` | one check fails: `QFUSE: T=1 rep 0: q8_1 bytes differ` - the fused GR read's own q8_1 image is not bitwise the `native_quantize_q8_1` bytes on gfx906. **Localized: it is the fast hyper-connection read - `STRATA_GR_FAST=0` makes gr_parity pass with 0 failures** (`STRATA_GR_FAST=1`, the default here, is the wave64 "norm loads in flight, 8 lanes per row" layout, whose `gr_q8_tail` does not reproduce the separate quantizer's bytes). `STRATA_QFUSE` is off by default (only gfx1151 turns it on), so the engine does not take that path; still a real parity gap worth reporting |
 | `ple_parity` | needs the Q2_0 PLE fixture `../../Q2_0/...-00002-of-00002.gguf`, not on this box |
 | `expert_multi_test` | refuses the CPU: the Q2_0 CPU expert kernel needs AVX512-VNNI/VBMI (this CPU is AVX2) |
 | `expert_parity`, `pool_test`, `pool_stress` | **SIGILL**, no output. `src/kernels/cpu/expert.cpp` is compiled with `-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi` (CMakeLists:1038), so clang 23 emits AVX-512 encodings *everywhere in that TU* - including inside `cpu_features()`, which is pure CPUID. gdb: `vpandd -0x5dc4f(%rip){1to4},%xmm0,%xmm0` in `strata::kernels::cpu::cpu_features()`. The three tests call `cpu_features()` first thing. Upstream should move the probe (and the AVX-2 fallbacks) out of the AVX-512 TU, or use `target("avx512...")` per function |
@@ -92,15 +95,26 @@ native-pack run ever puts work on the CPU expert pool here, that is where it wou
   for the original family (not `-coder`), `--expert-cache auto`, `--prefill 4096`, `--spec 4 --spec-min-p 0.5`,
   `--kv int8 --kv-resident 32768`, `--pcie-frac 0`, `--vram-reserve-mib 600`, `"gpu": [0, 1]`, `"layer_split": "27"`.
   Our cards are 32 GB each, so the split point and `--max-context` should be re-measured, not copied.
-- Still to do before serving: the native pack (`tools/iq_pack.py --gguf <shard1> --out packs/iq3_s --experts-bin` -
-  `--experts-bin` is required for mmap on this backend), the MTP draft layer (`tools/mtp_fetch.py fetch`,
-  `tools/mtp_pack.py --experts q2_0`, `tools/mtp_pack`... `tools/mtp_rt.py --gguf mtp/mtp-q2_0.gguf --out mtp/rt`),
-  then `python -m serve.server --engine strata --config <json> --port 8080`.
+- Storage: everything for the run lives under **`/biglocal/strata/`** (Kingston A400 480 GB local SATA SSD, 374 GB
+  free): `models/IQ3_S/` the GGUF shards, `packs/<tag>/` the pack (`experts.bin` ~50 GB for IQ3_S), `mtp/` the draft
+  layer, `logs/`. `/local` (SATA SSD) has only 37 GB free - a pack does not fit there. `/data` is NFS over the LAN:
+  fine for the GGUFs, wrong for the PLE table's random reads, so shard 2 goes to the local SSD before measuring
+  anything. `/tmp` is tmpfs (wiped on reboot); `/local/git/...` and `/biglocal/...` persist.
+  Copy with `/local/tmp/strata906/copy_model.sh` (`SRC=/data/models/strata/IQ3_S bash copy_model.sh`).
+- Still to do before serving (`/local/tmp/strata906/prepare_model.sh` does all of it): the native pack
+  (`tools/iq_pack.py --gguf <shard1> --out /biglocal/strata/packs/iq3_s --experts-bin` - `--experts-bin` is required
+  for the mmap'd arena on this backend), then the MTP draft layer into `/biglocal/strata/mtp/`
+  (`tools/mtp_fetch.py fetch --out <mtp>`, `tools/mtp_pack.py --src <mtp> --experts q2_0 --out <mtp>/mtp-q2_0.gguf`,
+  `tools/mtp_rt.py --gguf <mtp>/mtp-q2_0.gguf --out <mtp>/rt`, with
+  `STRATA_GGUF_PY=/local/git/deps/llama.cpp-3cf0325/gguf-py`), then `serve.sh` /
+  `python -m serve.server --engine strata --config /local/tmp/strata906/strata-iq3_s.json --port 8080`.
+  The `.venv` (Python 3.14, `requirements.txt` pinned) is already created in the repo.
 - Images: only through the CPU encoder (`--vision cpu`).
 
 ## Open items
 
-- Report the `gr_parity` QFUSE parity gap and the `expert.cpp` AVX-512 SIGILL (plus the two test-harness skips)
-  upstream; they are the difference between "79/87" and a clean run on an AVX2 + gfx906 box.
+- Report the `gr_parity` QFUSE parity gap (localized to the gfx906 `STRATA_GR_FAST` layout: `STRATA_GR_FAST=0`
+  passes) and the `expert.cpp` AVX-512 SIGILL (plus the two test-harness skips) upstream; they are the difference
+  between "79/87" and a clean run on an AVX2 + gfx906 box.
 - PR #1187 stays unapplied unless a Q2_0-packed model is used.
 - No model run measured yet on this box: no throughput numbers, no acceptance numbers.
