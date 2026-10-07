@@ -111,10 +111,64 @@ native-pack run ever puts work on the CPU expert pool here, that is where it wou
   The `.venv` (Python 3.14, `requirements.txt` pinned) is already created in the repo.
 - Images: only through the CPU encoder (`--vision cpu`).
 
+## First end-to-end run (2026-10-07): prep, boot, numbers
+
+**Prep** (all under `/biglocal/strata/`, scripts in `/local/tmp/strata906/`):
+
+| step | result |
+|---|---|
+| NFS -> local SSD copy (`copy_model.sh`) | 78 GB in 14 min (~100 MB/s), both shard sizes verified against the source |
+| `tools/iq_pack.py --gguf <shard1> --out packs/iq3_s --experts-bin` | rc=0, **1150 s**; `experts.bin` 50,292,326,400 B (packed per-layer blob layout), `dense.bin` 1.54 GB, `tokenizer/` (vocab 248,320) |
+| `tools/mtp_fetch.py fetch` | rc=0, 474 s, 4.9 GB of `mtp.*` tensors by HTTP range reads |
+| `tools/mtp_pack.py --experts q2_0` / `tools/mtp_rt.py` | rc=0, 209 s / 3 s; `mtp-q2_0.gguf` 889 MB, `rt/` = experts 708 MB + dense 116 MB + draft_vocab 425 KB |
+| disk after prep | 78 GB models + 49 GB pack + 6.5 GB MTP; 241 GB free on `/biglocal` |
+
+**Low-RAM mode - what this box actually needs.** 46 GB RAM < IQ3_S's 50.3 GB expert arena, so the low-RAM mode applies,
+and setup's automatic choice for it is **`--resident-experts`** (engine >= 0.1.40 runs the resident variant on a layer
+split, #642; `setup.py:split_mmap()` only downgrades it to `--mmap-experts` for older engines). Do **not** use the
+community report's `STRATA_ARENA_MMAP=1` with an `iq_pack.py` pack: `ArenaExpertSource` maps `pack/experts.bin` only
+when its size equals the *arena* layout (uniform max blob + one blob of padding), `iq_pack.py` writes the packed
+per-layer layout (50,292,326,400 B), the size check fails **silently**, and the engine falls through to the 46.8 GiB
+anonymous arena - exactly what the low-RAM mode exists to avoid. `--mmap-experts` / `--resident-experts` do accept the
+packed layout (`generate.cpp:3699`, PR #121).
+
+**Boot** (`/local/tmp/strata906/strata-iq3_s.json`: `--expert-cache auto --resident-experts --prefill 4096 --spec 4
+--spec-min-p 0.5 --max-context 65536 --kv int8 --vram-reserve-mib 600 --pcie-frac 0`, `"gpu": [0,1]`,
+`"layer_split": "auto"`):
+
+- `ready:` line after **250 s**; auto split put layers **0-25 on GPU0, 26-47 on GPU1**.
+- expert cache auto: GPU0 27.68 GiB free -> 10,927 slots, **13,312 slots = 24.19 GiB** total, pre-filled from
+  `data/expert-profile.bin` in 108.7 s (239 MB/s), PROFILE policy, no eviction; GPU1 had 25.65 GiB of room.
+- 11,264 experts stay on the mmap fallback; across the six measured runs **0 RAM blobs and 0 file blob reads**
+  (every routed expert was in the cache). `resident RAM mode: 0.00 GiB of experts in RAM`.
+- MTP draft layer 876 MiB of VRAM, draft head over 106,299 tokens (212.9 MiB); verify window up to 6 tokens,
+  74.7 MiB of device buffers, 100% VRAM resident (zero-doorbell graph).
+- VRAM 30.7 + 30.7 GiB used of 31.98 each; engine RSS 36 GB during the load, **2.4 GB idle** (the mmap pages go back).
+  11 expert-pool workers.
+
+**Numbers** (`bench/results/2026-10-03-community-2x-mi50/benchmark.py`, 3 runs per length, greedy, 256 output tokens,
+0 reused tokens, out `/local/tmp/strata906/bench-out/`):
+
+| prompt | prefill tok/s | decode tok/s | draft acceptance |
+|---|---|---|---|
+| 4,096 | **405** (383-406) | **57.5** (54.6-61.3) | 450/678 = 0.66 |
+| 32,768 | **674** (673-675) | **56.3** (54.2-60.2) | 451/649 = 0.70 |
+
+For comparison the community 2x MI50 **16 GB** / IQ1_M report measured 321 and 523 tok/s prefill and 50.1 and
+47.8 tok/s decode at 4K / 32K. Correctness smoke: `What is 17 times 23?` -> `391` (4 tokens, 0.91 s round trip).
+
+**ctest with `STRATA_GR_FAST=0`: 80 of 87** (gr_parity passes); the 7 left are the platform/harness ones in the table
+above.
+
 ## Open items
 
 - Report the `gr_parity` QFUSE parity gap (localized to the gfx906 `STRATA_GR_FAST` layout: `STRATA_GR_FAST=0`
   passes) and the `expert.cpp` AVX-512 SIGILL (plus the two test-harness skips) upstream; they are the difference
   between "79/87" and a clean run on an AVX2 + gfx906 box.
 - PR #1187 stays unapplied unless a Q2_0-packed model is used.
-- No model run measured yet on this box: no throughput numbers, no acceptance numbers.
+- No model run measured yet on this box: no throughput numbers, no acceptance numbers. *(superseded - see "First
+  end-to-end run" above)*
+- Next measurements on this box: `--expert-cache 24576` (about 53 GiB of room vs the 46.8 GiB arena) to hold every
+  expert in VRAM and delete the file fallback; `--max-context 131072` and a 128K run; `--prefill auto` / 8192 for
+  prefill; and whether `--pcie-frac 0` (the gfx906 report's setting) still costs anything now that the cards hold
+  the cache.
