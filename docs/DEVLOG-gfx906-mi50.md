@@ -172,3 +172,109 @@ above.
   expert in VRAM and delete the file fallback; `--max-context 131072` and a 128K run; `--prefill auto` / 8192 for
   prefill; and whether `--pcie-frac 0` (the gfx906 report's setting) still costs anything now that the cards hold
   the cache.
+
+## 2026-10-27: latest stock vs this branch, the sfnx fork, and what a per-layer split would buy
+
+Three questions: did the 3,404 upstream commits since `82f46a8` help this box, can the sfnx fork (every layer split
+across all cards, hand-rolled PCIe sums instead of NCCL) be measured here, and if not, is its design portable.
+
+### Latest main builds for gfx906 only with one compat patch
+
+`origin/main` at `5e8a4cca` (0.2.7) does **not** compile for gfx906: `src/core/dflash2.cpp` picks its stream-priority
+call with `#if defined(STRATA_USE_HIP)`, but the gfx906 build is `STRATA_HIP_GFX906` + the compat layer (it defines
+`__HIP_PLATFORM_AMD__`, *not* `STRATA_USE_HIP`), so the CUDA branch is compiled and
+`cudaDeviceGetStreamPriorityRange`, `cudaStreamCreateWithPriority` and `cudaStreamDefault` are unmapped. Three lines in
+`include/strata/platform/hip_compat/strata_hip.h` fix it (`#define` to the `hip*` names). Worktree
+`/local/git/strata-main`, branch `gfx906-latest-fix`, commit `f42a5021`; everything else (llama.cpp pin, IQ3_S pack,
+MTP runtime) is unchanged. `strata-device --selftest` OK.
+
+### Measured (same client, same prompts, cold runs only)
+
+Client `bench/results/2026-10-03-community-2x-mi50/benchmark.py` pinned at `/local/tmp/strata906/bench_tool.py`, `--root`
+the old tree for the tokenizer, 3 runs per length, 256 greedy tokens, prompt cache hits discarded (a warm repeat is
+never a steady-state sample), two reps per arm in a fixed interleaved order. `O` = this branch's Oct-6 build,
+`N` = latest main.
+
+| arm | 4K prefill | 4K decode | 32K prefill | 32K decode |
+|---|---|---|---|---|
+| O, branch flags, model-card penalties on | 404.1 | 57.00 | 675.0 | 55.90 |
+| O, penalties off | 401.2 | 57.13 | 667.5 | 55.98 |
+| O + `--pipeline-windows 2 --trim-stage-weights --layer-split 26`, penalties off | 402.0 | **63.18** | 667.7 | **63.36** |
+| N, branch flags (= auto split K=24) | 363.8 | 57.30 | 655.1 | 53.00 |
+| N + pipeline + trim (split 26), penalties on | 393.2 | 57.10 | 664.7 | 54.50 |
+| N + pipeline + trim, draft layer on card 0 (`STRATA_MTP_STAGE0=1`) | 390.8 | 57.20 | 650.9 | 54.90 |
+| N + `STRATA_SPLIT_OVERLAP=1` | 362.2 | 58.90 | 659.0 | 50.70 |
+| N + pipeline + trim + `--spec 6` | 388.9 | 56.34 | 648.0 | 52.13 |
+| **N + pipeline + trim, penalties off** | 390.6 | **63.89** | 658.6 | **62.67** |
+
+- **The 3,404 commits are not an uplift on this box.** Same flags: prefill -10% (404 -> 364), decode unchanged; with
+  `--trim-stage-weights` prefill recovers to -2..-3% and decode is still unchanged. What did move decode is
+  `--pipeline-windows 2` (+11% at 4K, +13% at 32K) - which this branch already had (the feature dates from #3173).
+- `--spec 6` is worse than 4 here (56.3 vs 57.2). `STRATA_MTP_STAGE0=1` and `STRATA_SPLIT_OVERLAP=1` change nothing.
+- The old build's auto split is K=26 and the new one's is K=24; with the explicit 26 the prefill gap narrows, so part of
+  "N is slower" is the split choice, not the tree.
+
+### The penalty gate silently disables the pipeline (upstream bug)
+
+Latest main prints, per request, `--pipeline-windows: a request with repetition penalties (penalty_last_n) decodes
+serially` (`generate.cpp`: `pl_serial = hist_n > 0`). `hist_n` comes from the wire request's `penalty_last_n`, which
+`serve/server.py` sends whenever a repeat/frequency/**presence** penalty is on. `MODEL_CARD_SAMPLING["qwen4exp"]
+["instruct"]` is `{temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5}`, so **every ordinary chat request of
+this model carries `penalty_last_n=64`** and the pipeline — the +12% above — never runs. A client cannot see it. Only
+`"sampling": {"presence_penalty": 0}` in the run config (or `--pipeline-windows 0` to make it explicit) changes the
+outcome. Worth reporting upstream; on two cards it is a 12% decode setting.
+
+### The sfnx fork cannot be measured here
+
+`johnfink8/sfnx` is a from-scratch **CUDA** engine for one model (nvcc `-arch=sm_70`, tensor-core `mma`, CUPTI tracer,
+`cudaHostAllocPortable`), 12 sources, no HIP/ROCm path anywhere in `Makefile`/`README`/`docs`/`src`. It is not a Strata
+fork with a gfx906 switch off; there is nothing to build for this box. Its own 2-card numbers against Strata on 2
+V100s (`docs/benchmarks.md`): code edit 152.7-154.4 vs 130.6-134.7 tok/s, prose 90-93.8 vs 64.5-68.2, 32K prompt
+2,814-2,885 vs 2,071-2,120 tok/s — i.e. the prize at two cards is +17% to +37%, not the 3-card headline.
+
+Its design (worth studying, not cherry-picking): every layer split across all cards — experts by FF width, GDN by
+value heads, attention K/V by position (blocks of 4 round-robin, partial results merged), output head by vocabulary
+third; hyper-connection mixes, router and embeddings copied on every card; the two sums per layer hand-written as GPU
+threads storing into the peer's memory inside the graph (block-level flags around a ring), explicitly instead of NCCL.
+
+### Where our 37.5 ms decode window actually goes
+
+`STRATA_VERIFY_PROFILE=1 STRATA_DECODE_TIMING=1`, 4K prompt, `N` serial split (stage 0 = GPU0 layers 0-23, stage 1 =
+GPU1 layers 24-47), 112 windows of 2.31 tokens: **18.15 + 19.34 = 37.5 ms** (39.9 measured window incl. hand-off).
+Host-side per-layer work is **0.00 ms** (every routed expert is in a VRAM cache), so the window is pure GPU time.
+
+Stage 0 (18.15 ms), by group: expert GEMV (VRAM hits) 4.05 (22%), GDN core (qkv/conv/ab/z/rec/out-proj) 4.23 (23%),
+hyper-connections (6 kernels) 3.29 (18%) + QSA-layer HC 0.84, router+plan+bell 1.73 (10%), shared+quant 1.13 (6%),
+QSA attention 1.6 (9%), the rest 1.3. Stage 1 additionally runs the output head, 1.87 ms.
+
+### Inter-card sums on gfx906 are nearly free (probe)
+
+`/local/tmp/strata906/peer_sum.cc` (hipcc, gfx906, two cards, P2P both ways confirmed): a kernel on **both** cards
+writing its own contribution into the peer's buffer, then one add kernel a card — the sfnx mechanism — replaces RCCL.
+Median of 5, 96 sums = the per-window count sfnx quotes:
+
+| sums | type | peer-store sum | `hipMemcpyPeerAsync` + add |
+|---|---|---|---|
+| 1 x 5,120 | fp16 | 8.0 us | 8 us |
+| 96 x 5,120 | fp16 | **0.334 ms** (3.5 us/sum) | 0.333 ms |
+| 96 x 5,120 | fp32 | **0.765 ms** (8.0 us/sum) | 1.042 ms |
+
+Against a 37.5 ms window that is 1-2%. (RCCL hung at its first collective in this single-process two-card harness, so no
+RCCL figure; the sfnx note that NCCL costs 85-110 us a small all-reduce over PCIe is consistent with our earlier
+finding that TP=2 on gfx906 buys nothing for decode.)
+
+### Verdict on porting the per-layer split
+
+The two things sfnx depends on both hold here: peer sums are cheap (0.3-0.8 ms/window) and the window is pure GPU
+work with no host bottleneck to hide behind. The blocker is what the window is made of: **experts are only 22% of it.**
+Splitting only the routed experts by FF width — the cheapest piece of sfnx's design, and the one that maps onto
+Strata's existing `PeerExperts` (`--peer-device`, which already computes a second card's experts but returns rows
+through mapped host memory) — is capped at about **1.11x**. Anything close to sfnx's 2x needs the hyper-connection
+reads (23%), the GDN core (23%), the router/plan/bell (10%) and the attention (9%) split across the cards too, plus a
+partial-attention merge and a vocabulary split of the head. That is a redesign of the per-layer path, not a port: none
+of sfnx's kernels can be reused (different ISA features, different layouts, different quant formats).
+
+Cheaper things in the same direction, in order of effort: (1) `--peer-device`/`--remote-expert-opt` with peer **stores**
+instead of the mapped-host bounce (bounded change, 22% group); (2) reduce the router/plan/bell 1.73 ms and
+shared+quant 1.13 ms per stage (28% of a stage's window is bookkeeping, and it is the part a split would otherwise
+duplicate); (3) `--pipeline-windows 2` is already the +12% and needs no port.
