@@ -346,40 +346,54 @@ the opt-in `STRATA_GR_V3` two-kernel read - off here, and see below, it cannot t
 mode is not present in this path; what it taught is the habit of asking.
 
 **Where the time is.** A GR read is 13.19 MB of bf16 weights (`w_down` 320x10,240 + `w_up` 10,240x320 + inject), 2 per
-layer (the two streams), 48 per window per card = **630 MB**, and it costs 3.14 ms of an 18.15 ms stage. `fused_gr_bench`
-(8 cold weight sets, the engine's own harness) at T=3: read **74.7 us** = norm 11.2 + down 40.6 + up 28.5 =>
-**176 GB/s** effective (down 161, up 230) against the card's ~1 TB/s. This is memory-level parallelism, not ALU and
-not spills: 41 blocks for the down projection, and each warp streams one 20 KB row.
+layer (the two streams), 48 per window per card = **630 MB**, and it costs 3.14 ms of an 18.15 ms stage.
+`fused_gr_bench` (16 cold weight sets, the engine's own harness) at T=3, one read, median of the runs:
 
-| switch (server A/B, profile stamps on) | 4K decode | 32K decode |
+| what runs | read | norm | down | up | the read's bytes/s |
+|---|---|---|---|---|---|
+| plain (the bench's default variant) | 74.7 us | 11.0 | 40.6 | 28.5 | 176 GB/s |
+| split (`STRATA_HC_SPLIT=1`) | 73.5 us | 11.0 | 38.9 | 28.5 | 179 GB/s |
+| **staged + fast (what the engine runs)** | **64.5 us** | 11.0 | 29.9 | 28.3 | **204 GB/s** |
+| staged + the q8_1 image written inside the read (QFUSE, as in the engine) | 68.9 us | 11.0 | 29.6 | 33.3 | 191 GB/s |
+| `STRATA_GR_SPLIT=1` (K-split down, no q8 image) | 65.2 us | 11.2 | 30.4 | 28.5 | 202 GB/s |
+| `STRATA_GR_V3=1` | **refused on gfx906** | | | | |
+
+So the group runs at ~200 GB/s of the card's ~1 TB/s, and at the stamp level it is three kernels that each stream
+weights once: this is memory-level parallelism, not ALU and not spills (41 blocks for the down projection, one 20 KB row
+per warp). `STRATA_GR_V3` - the read built to fix exactly that with 164/328 blocks - is declined here: "needs the
+two-half split on this card, which fails its checks (#375)", because its down asks for `T x N` floats of dynamic LDS
+(61 KB at 6 tokens) against this card's 64 KB opt-in limit.
+
+Server-level A/B (all with `STRATA_VERIFY_PROFILE=1`, which itself costs ~7% - the same config reads 60.91 with the
+stamps against 65.23 without, so these arms compare only among themselves):
+
+| arm | 4K decode | 32K decode |
 |---|---|---|
-| staged + fast (control, mode 8) | 60.91 | 59.88 |
-| `STRATA_HC_SPLIT=2` explicit (same as control) | 60.85 | 59.84 |
+| staged + fast (control) | 60.91 | 59.88 |
+| `STRATA_HC_SPLIT=2` explicit (same as the control) | 60.85 | 59.84 |
 | `STRATA_HC_PERSIST=1` | 60.91 | 59.59 |
-| `STRATA_GR_SPLIT=1` (K-split down) | 62.51 | 59.80 |
+| `STRATA_GR_SPLIT=1` | 62.51 | 59.80 |
 | `STRATA_GR_FAST=0` | 59.04 | 57.97 |
 
-`STRATA_VERIFY_PROFILE=1` itself costs ~7% (the same config reads 60.91 with the stamps against 65.23 without), so those
-arms compare only among themselves - worth knowing before quoting any profile-enabled number.
+Clean, interleaved, no stamps (control E8 = 65.23 / 65.29 / 65.22 at 4K and 63.75 / 63.76 / 63.68 at 32K over three
+sessions - the arm reproduces itself to 0.1%):
 
-**What the isolated bench says.** `fused_gr_bench 200 1 6 8` (cold weights, 8 rotating sets, per-stage GPU stamps):
-the staged read wins over split (T=3: 64.1 vs 74.5 us) and over plain; `STRATA_GR_V3=1` is **refused on gfx906** -
-"needs the two-half split on this card, which fails its checks (#375)" - because the v3 down wants `T x N` floats of
-dynamic LDS (61 KB at 6 tokens) against this card's 64 KB opt-in limit; and `STRATA_GR_SPLIT=1` takes the down from
-40.6 to 30.2 us (-26%) and the whole read from 74.7 to 65.3 (-12.6%), T=6: 109.9 -> 93.6.
+| arm | 4K decode | 32K decode |
+|---|---|---|
+| E8 (mode 8, pipeline, penalties off) | 65.29 | 63.76 |
+| `STRATA_GR_SPLIT=1` (G1, two runs) | **67.41 / 67.47** | 62.16 / 60.21 |
+| `STRATA_QFUSE=0` (G2) | 65.27 | 63.76 |
 
-**End to end, clean (no profile), interleaved G1, E8, G1:** mode 8 + `STRATA_GR_SPLIT=1` = **67.41 / 67.47 tok/s** at
-4K against 65.29 for the control in the same session (+3.3%, outside the arm spread), prefill unchanged; 32K
-62.16 / 60.21 against 63.76 - inconclusive, the 32K spread is larger than the effect. **It changes the numbers**: three
-greedy prompts against the same config without it - two diverge (after 28 and 160 characters, both coherent
-continuations), one is identical, which is what the source says it does ("another summation order ... a greedy tie can
-flip", and `gr_parity`'s multi-token-equals-single-token contract no longer holds). So it stays opt-in until someone
-measures its quality, not its speed.
-
-**What is already hipfire-grade in the staged kernel** (which is why the inner loop is not the problem): 16-byte `uint4`
-weight loads, a register double buffer of the next tile (`wnext`) filled while the current one computes, `cp.async`
-staged activation tiles in LDS, two rows per warp, butterfly sums. Their "wider loads + prefetch + load-defer" recipe
-is in place. What is left is grid width and a separate norm pass.
+**+3.3% at 4K from `STRATA_GR_SPLIT=1`, and no mechanism found for it yet.** The isolated read says the split down is
+not faster than the staged one (30.4 vs 29.9 us), turning QFUSE off reproduces nothing (65.27), and 32K is
+inconclusive (its arm spread is larger than the effect). Two interleaved runs landing on 67.41 / 67.47 against a
+control that reproduces to 0.1% says the effect is real; what it is not is the GR kernel. The prime suspect is the
+downstream difference the source documents - the split path returns "no q8_1 (the caller quantizes)", so the caller
+takes a different quantize/attention path - which the bench cannot see. **It also changes the numbers**: three greedy
+prompts against the same config without it, two diverge (after 28 and 160 characters, both coherent continuations), one
+is identical, exactly as the source says ("another summation order ... a greedy tie can flip", and `gr_parity`'s
+multi-token-equals-single-token contract no longer holds). So it stays opt-in until both the mechanism and the quality
+are measured.
 
 **The next step, with the numbers it has to beat.** (a) Staged *and* K-split in one kernel - each helps, neither of the
 two existing variants has both: the down would go 40.6 -> ~15 us. (b) Fold the norm into the down block (the v3 read
