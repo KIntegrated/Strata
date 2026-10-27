@@ -331,3 +331,62 @@ on this 35B-class model is that path working.
    words, so the 1,440-int token stride (45 x 32) does not collide. Keep the rule for any new tiled kernel; nothing to
    fix today.
 
+## 2026-10-27: hyper-connection reads - the spill lead was a dead end, a K-split is worth 3%
+
+The lead from the hipfire survey was a VGPR/spill audit of the hyper-connection (GR) kernels, 23% of the decode window.
+Done; it splits into "nothing to fix" (the spills are in code that does not run here) and "one real lever" (the grid is
+41 blocks wide for a 13 MB read).
+
+**The audit.** Metadata from `build-906/CMakeFiles/strata_kernels.dir/src/kernels/cuda/fused_gr.cu.o` (clang bundle ->
+`llvm-readelf --notes`). The GR read the engine actually runs on this box is the **staged** variant with
+`STRATA_GR_FAST` (startup line: "the hyper-connection read runs as staged ... checked bit for bit against the plain
+read"): `gr_down_staged_kernel<1..6>` 88-122 VGPR / **0 spills**, `gr_norm_fast_kernel` 109 / 0, `gr_up_fast_kernel`
+119 / 0. The spilling kernels (256 VGPR, 956 / 636 / 312 B of scratch) are `gr_down_v3_kernel<1,6|5|4,true>`, i.e.
+the opt-in `STRATA_GR_V3` two-kernel read - off here, and see below, it cannot turn on. So hipfire's headline failure
+mode is not present in this path; what it taught is the habit of asking.
+
+**Where the time is.** A GR read is 13.19 MB of bf16 weights (`w_down` 320x10,240 + `w_up` 10,240x320 + inject), 2 per
+layer (the two streams), 48 per window per card = **630 MB**, and it costs 3.14 ms of an 18.15 ms stage. `fused_gr_bench`
+(8 cold weight sets, the engine's own harness) at T=3: read **74.7 us** = norm 11.2 + down 40.6 + up 28.5 =>
+**176 GB/s** effective (down 161, up 230) against the card's ~1 TB/s. This is memory-level parallelism, not ALU and
+not spills: 41 blocks for the down projection, and each warp streams one 20 KB row.
+
+| switch (server A/B, profile stamps on) | 4K decode | 32K decode |
+|---|---|---|
+| staged + fast (control, mode 8) | 60.91 | 59.88 |
+| `STRATA_HC_SPLIT=2` explicit (same as control) | 60.85 | 59.84 |
+| `STRATA_HC_PERSIST=1` | 60.91 | 59.59 |
+| `STRATA_GR_SPLIT=1` (K-split down) | 62.51 | 59.80 |
+| `STRATA_GR_FAST=0` | 59.04 | 57.97 |
+
+`STRATA_VERIFY_PROFILE=1` itself costs ~7% (the same config reads 60.91 with the stamps against 65.23 without), so those
+arms compare only among themselves - worth knowing before quoting any profile-enabled number.
+
+**What the isolated bench says.** `fused_gr_bench 200 1 6 8` (cold weights, 8 rotating sets, per-stage GPU stamps):
+the staged read wins over split (T=3: 64.1 vs 74.5 us) and over plain; `STRATA_GR_V3=1` is **refused on gfx906** -
+"needs the two-half split on this card, which fails its checks (#375)" - because the v3 down wants `T x N` floats of
+dynamic LDS (61 KB at 6 tokens) against this card's 64 KB opt-in limit; and `STRATA_GR_SPLIT=1` takes the down from
+40.6 to 30.2 us (-26%) and the whole read from 74.7 to 65.3 (-12.6%), T=6: 109.9 -> 93.6.
+
+**End to end, clean (no profile), interleaved G1, E8, G1:** mode 8 + `STRATA_GR_SPLIT=1` = **67.41 / 67.47 tok/s** at
+4K against 65.29 for the control in the same session (+3.3%, outside the arm spread), prefill unchanged; 32K
+62.16 / 60.21 against 63.76 - inconclusive, the 32K spread is larger than the effect. **It changes the numbers**: three
+greedy prompts against the same config without it - two diverge (after 28 and 160 characters, both coherent
+continuations), one is identical, which is what the source says it does ("another summation order ... a greedy tie can
+flip", and `gr_parity`'s multi-token-equals-single-token contract no longer holds). So it stays opt-in until someone
+measures its quality, not its speed.
+
+**What is already hipfire-grade in the staged kernel** (which is why the inner loop is not the problem): 16-byte `uint4`
+weight loads, a register double buffer of the next tile (`wnext`) filled while the current one computes, `cp.async`
+staged activation tiles in LDS, two rows per warp, butterfly sums. Their "wider loads + prefetch + load-defer" recipe
+is in place. What is left is grid width and a separate norm pass.
+
+**The next step, with the numbers it has to beat.** (a) Staged *and* K-split in one kernel - each helps, neither of the
+two existing variants has both: the down would go 40.6 -> ~15 us. (b) Fold the norm into the down block (the v3 read
+does exactly this; on gfx906 it only has to stop asking for `T x N` floats of LDS - stage 2 tiles like the staged kernel
+does, which is the reason v3 is refused): 11.2 -> 0 us. (c) The up projection's 320-wide reduction, 28.5 us at 160
+blocks, same treatment. All three land the read near 27-30 us, the group at ~1.2 ms, the stage at 16.2 ms and decode at
+about +10%. Also closed for this config: `STRATA_HC_REQ8` (int8 HC weights, 0.56x the bytes) is refused on a layer split
+by design ("does not support a layer split yet"), so the one 2x byte reduction on the table is not available to a
+two-card run.
+
