@@ -278,3 +278,56 @@ Cheaper things in the same direction, in order of effort: (1) `--peer-device`/`-
 instead of the mapped-host bounce (bounded change, 22% group); (2) reduce the router/plan/bell 1.73 ms and
 shared+quant 1.13 ms per stage (28% of a stage's window is bookkeeping, and it is the part a split would otherwise
 duplicate); (3) `--pipeline-windows 2` is already the +12% and needs no port.
+
+## 2026-10-27: hipfire's gfx906 Q2-Q4 kernel work - what transfers
+
+`/home/kread/git/hipfire` is a from-scratch AMD engine with the deepest public gfx906 kernel work we have (tiled dp4a
+MMQ, a wave64 GEMV family for HFQ4/HFQ6/MQ4, FWHT-rotated sub-4-bit formats, fused projections, and a
+kernel-metadata -> PMC-counter methodology). Read against this box's measured stage table (18.15 ms stage-0 window:
+experts 22%, hyper-connection reads 23%, GDN core 23%, attention 9%, router/plan/bell 10%, shared+quant 6%).
+
+**Already at parity - do not port.** (1) The decode GEMV topology: hipfire's hot kernels put two rows in one wave64 and
+interleave four groups; Strata's `mode 7` does the same (row0/row1 in one wave, tokens inside the K loop, Q8_1
+activations, LDS-staged activations, IQ table lookups). hipfire's own decode investigation ended by discovering its
+kernels already had that topology, i.e. the lever is spent. (2) The prompt path: hipfire rebuilt llama.cpp's tiled
+MMQ (nwarps=4, runtime mmq_x, load-defer); Strata's native-pack prompt path *runs* llama.cpp's MMQ, and 390-670 tok/s
+on this 35B-class model is that path working.
+
+**Transfers, ranked by expected value here.**
+
+1. **A VGPR/spill audit of the hyper-connection kernels** (23% of the window, the largest non-expert group). Metadata
+   out of `build-906/CMakeFiles/strata_kernels.dir/src/kernels/cuda/` (clang bundle -> `llvm-readelf --notes`):
+   `gr_down_v3_kernel<1,6,true>` is **256 VGPR with 956 B/thread of spills** (`<1,5,true>` 636, `<1,4,true>` 312);
+   `gr_up75_kernel` variants spill 52-104 B; the read path's hot kernels sit at 239-240 VGPR, i.e. 1-2 waves/SIMD.
+   hipfire's single most valuable gfx906 lesson is exactly this: a *correct* tiled kernel with 2,121 spilled VGPRs and
+   7,048 B/thread of scratch ran 7.4x slower than its FP16 reference (46.7 tok/s) until the tile was resized, which
+   took it to 120.9 (+159%), and 0.009% LDS bank conflicts proved the spilling, not LDS, was the story. Their
+   remedies: resize the tile, hoist wave-uniform scale/zero-point to SGPRs with `__builtin_amdgcn_readfirstlane`
+   (`sgpr_broadcast_*`; they measure <5% a kernel but for free), keep `__launch_bounds__` in the band that keeps the
+   wanted waves/SIMD. Note `gr_down_v3` is not the default read on HIP (`gr_v3_default_on` returns false for HIP),
+   so the spills cost nothing today - the finding is the audit habit plus the v3 variants being unusable as-is.
+2. **Across-quad prefetch in the hot GEMV loops** (experts 22%, GDN qkv/z/out-proj 13%). hipfire issues an inline-asm
+   `global_load_dword` for the next iteration's weights: **+4.8% end-to-end** on the residual GEMV (51.9 -> 54.4
+   tok/s), and **nothing** on the other three kernels - the +17 VGPR it adds moved `fused_qkv` from 5 to 4 waves/SIMD
+   and cancelled the L2 win. Their L2 hit rate justified it (40-47% on the hot GEMVs: the weights, not the
+   activations, miss). Rule to carry over: prefetch one kernel at a time and check the VGPR band before believing it.
+3. **The fused gate/up + SwiGLU + q8_1 launch - measured, +2%, token-identical.** Strata already has it as expert
+   `STRATA_EXP_MODE=8`, but gfx906's default is mode 7. Interleaved A/B (E7, E8, E7), penalties off, pipeline on:
+   mode 7 **63.94 / 64.01 tok/s** at 4K and 62.51 / 62.48 at 32K; mode 8 **65.23** and **63.75** (+2.0% both
+   lengths, prefill unchanged at 390). Three greedy prompts (code, prose, a function header) came back
+   **character-identical** between the modes, as the mode-8 comment claims ("bitwise equal to mode 0"). Worth asking
+   upstream to default mode 8 on gfx906; until then it is one env var in the run config.
+4. **GDN state requantization cadence.** hipfire's `requant GDN Q8/Q4 state per-token` and "FP32/Q4 DeltaNet state in
+   spec-decode" work is the same shape as Strata's GDN `q8`/`rec` stages (1.9 ms of a stage). A cadence knob, cheap
+   to try, sign unknown: hipfire's default became single-end requant with per-token as the opt-in.
+5. **FWHT rotation + MQ-style sub-4-bit formats** (their MQ3 is a working 3-bit format, quality threshold ~9B models;
+   MQ2 needs a Lloyd-Max codebook). This is a *model-side* format change (rotate the weights offline, rotate the
+   activations per token, with `fused_rmsnorm_mq_rotate` in the hot path at 5.2% of their decode) plus a new packer
+   and kernels - not a port. On this box the payoff is **capacity, not speed**: an IQ3_S-class model at MQ3 size would
+   free ~13 GB for context and expert headroom rather than add tok/s.
+6. **LDS bank-conflict methodology.** Their headline: a stride that is a multiple of 32 (the gfx906 bank count) is a
+   64-way conflict, 47% `LDSBankConflict`, 14% wallclock; +1 int of padding and `ds_read_b128` alignment (stride 40 at
+   large tiles) fixed it. Checked Strata's expert-path LDS staging: one token at a time with lanes on consecutive
+   words, so the 1,440-int token stride (45 x 32) does not collide. Keep the rule for any new tiled kernel; nothing to
+   fix today.
+
