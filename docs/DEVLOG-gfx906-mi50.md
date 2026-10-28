@@ -522,3 +522,42 @@ repacked expert GEMM is chasing the remainder - a few percent of prompt processi
 gather/flush/product path in a 7,100-line function. Worth doing when prompt speed matters more than decode (65K
 contexts on this box), not before.
 
+## 2026-10-28: the serving config now - 256K context, images, two parallel sessions
+
+Running: `/local/git/strata-main/build-906/strata` (latest main `5e8a4cca` + the compat patch `f42a5021`), config
+`/local/tmp/strata906/cfg/SERVE.json`, transient unit `strata-server`, log `/biglocal/strata/logs/strata-SERVE.log`.
+Mode 8 + `STRATA_HIP_PROMPT_F16=1` + `STRATA_DENSE_MMQ=1`, `--pipeline-windows 2 --trim-stage-weights`, `--kv int8`,
+`STRATA_ROUTE_TAIL_SKIP=0` (routing-tail pruning off; it was already off here - the engine only turns it on when not
+nearly every expert is cached, and 97.9% are), and now `--max-context 262144 --batch 2 --vision`.
+
+**What the boot says** (`--batch 2`, 256K, panel 26/24):
+
+- `--pipeline-windows 2 is off: not with --batch slots` - the two are exclusive, so two parallel sessions cost the
+  pipelined single-request decode.
+- `--batch: 2 slot sessions on CUDA0 (1.87 GiB each)`, `CUDA1 (1.86 GiB each)`: each slot holds a **full 262,144-token
+  int8 KV in 1.87 GiB**, i.e. 7.2 KB a token over 26 layers. Two slots take 3.74 GiB a card.
+- expert cache **12,976 slots / 23.58 GiB** (CUDA0) and **11,085 / 22.28 GiB** (CUDA1) = **24,061 of 24,576 profiled
+  pairs, 97.9%**, so the capacity comes almost entirely out of the reserve, not out of the model.
+- `/health`: `max_context 262144`, `images true`. VRAM 31.4 + 31.8 GiB of 31.98 used; RAM 14 GiB (the resident
+  experts plus the encoder).
+
+**Images.** `tools/vision` built CPU-only (`build-vision/bin/strata-vision`, `-DSTRATA_PORTABLE=OFF`, the pinned
+llama.cpp), config block `"vision": {exe, mmproj: /data/models/strata/mmproj-Qwen3.8-Flash-Next-BF16.gguf, model,
+gpu: false, max_tokens: 300, threads: 8}`; the server adds `--vision` itself. End to end: a picture of `4217` asked
+"What number or code is in this picture?" answered **`4217`**, 305 prompt tokens (the CPU encoder's 300-token cap plus
+the text). The encoder loads its 907 MB mmproj in 8.3 s and runs on 8 threads.
+
+**Speed, this config** (same harness, cold runs, 3 runs):
+
+| | 4K | 32K |
+|---|---|---|
+| prefill tok/s | 433.5 | 788.1 |
+| decode tok/s | 54.90 | 54.10 |
+
+Against the same build with **one** session and `--pipeline-windows 2` (477.2 / 64.97 at 4K, 807.4 / 63.65 at 32K):
+two sessions cost **-9% prompt and -15% decode** on a single request, and buy two requests at once - 2 concurrent
+requests finished in 4.7 s wall ("strata batch: slot 1 takes 20 tokens ..."), each answering normally.
+
+So: 256K, images and two slots all fit; the price is the pipeline, which `--batch` forbids. `SERVE.json` keeps 2 slots
+as asked; `cfg/BEST.json` is the one-session variant for a single interactive user.
+
