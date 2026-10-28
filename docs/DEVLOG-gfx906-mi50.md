@@ -561,3 +561,41 @@ requests finished in 4.7 s wall ("strata batch: slot 1 takes 20 tokens ..."), ea
 So: 256K, images and two slots all fit; the price is the pipeline, which `--batch` forbids. `SERVE.json` keeps 2 slots
 as asked; `cfg/BEST.json` is the one-session variant for a single interactive user.
 
+### 2026-10-28: what the second slot costs, measured - it is not VRAM
+
+VRAM is not the reason. At `--batch 2 --max-context 262144` the boot still holds **24,061 of 24,576 profiled expert
+pairs (97.9%)**: two full 256K int8 KVs cost 1.87 GiB each a card, and the caches only gave up 2% of their pairs.
+
+The cost is the window. Engine timing lines, same 4K prompt, one request at a time:
+
+| | windows | tokens/window | ms/window |
+|---|---|---|---|
+| one slot, serial | 111 | 2.31 | 39.9 |
+| one slot, `--pipeline-windows 2` | 106 | 2.42 | **37.9** |
+| `--batch 2`, one slot active | 110 | 2.33 | **44.5** |
+
+Tokens per window are the same, so drafting and acceptance are intact - the window itself got 12-17% dearer. Two
+engine-side reasons, both in the log:
+
+1. `--pipeline-windows 2 is off: not with --batch slots` - the two features are exclusive, so the +5-12% of overlap a
+   single conversation gets is gone.
+2. `--batch-mtp is off: a layer split with --batch pipelines the slots in groups by default and the pipelined groups run
+   no slot drafts` - in the default batch mode the slots' groups are pipelined across the two cards and **MTP slot
+   drafts are switched off**. Forcing `STRATA_BATCH_MTP=1` is overruled by that same line (set `--batch-groups 1` or
+   `STRATA_BATCH_MTP_SERIAL=1` to keep MTP with serial windows instead - not measured here).
+
+And the reason the second slot does not buy throughput back: **the decode window is already GPU-saturated** (the
+window breakdown is 0.0 ms of host work; the card does all of it). Two conversations share that time rather than
+filling idle capacity. Measured with both slots busy, 256 tokens each:
+
+| | per request | aggregate |
+|---|---|---|
+| 2 concurrent requests | **27.4 and 27.3 tok/s** | **54.5 tok/s** |
+| 1 request, same config | 54.9 | 54.9 |
+
+So on this box `--batch 2` halves each request and leaves the total where it was. Batching pays where a window is
+latency- or host-bound (small experts, a slow CPU pool, launch-bound kernels); here the GPU is the limit, so there is
+nothing for the second slot to overlap with. It stays useful for *responsiveness* (two people do not queue behind each
+other) - the run config keeps it as asked - but a single interactive user is better served by one slot with
+`--pipeline-windows 2` (65 tok/s against 55).
+
