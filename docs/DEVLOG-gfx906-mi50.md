@@ -491,6 +491,9 @@ cold only; each arm one boot, baseline re-measured in the same sessions):
   "prefill gemm: dense MMQ on") adds nothing on top of F16 here: this pack's dense weights are Q8_0/Q4_K, and the FP16
   path after the switch is already the fast one.
 - `STRATA_MMQ_KQ=1` is inert for an IQ3_S pack (no Q5_K/Q6_K dense tensors).
+- Three greedy prompts (a code file, a prose paragraph, a function header) through F16 + dense MMQ came back
+  **character-identical** to the baseline, so the FP16 rounding did not flip a token on any of them - evidence, not a
+  proof, and the reason `STRATA_HIP_PROMPT_F16` stays a switch rather than a silent default.
 - Not ported: `STRATA_PF_RP` / `STRATA_DENSE_RP`, the fork's vendored repacked int8 GEMMs. That is the remaining piece
   of their stack (vendoring mx-llama.cpp's `src/prefill/rp/` into our newer tree), and the numbers above say the F16
   switch is where most of the +30% comes from.
