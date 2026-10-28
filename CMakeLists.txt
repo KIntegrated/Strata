@@ -2065,6 +2065,10 @@ if(STRATA_NATIVE_EXPERTS)
     # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in STRATA_PF_FUSED=1; CUDA
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
+                # gfx906, vendored for a future port: mx-llama.cpp's repacked int8 expert GEMM (MIT,
+                # src/prefill/rp/LICENSE.mx-llama.cpp) and its glue.  Compiled, not called: the prompt path still
+                # runs llama.cpp's MMQ.  See docs/DEVLOG-gfx906-mi50.md, 2026-10-28 "mx-llama's repacked GEMM".
+                src/prefill/rp_moe.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
     if(STRATA_EXPERIMENTAL_SM60 AND NOT STRATA_HIP_GFX906)
