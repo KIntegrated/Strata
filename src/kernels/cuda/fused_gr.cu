@@ -787,6 +787,93 @@ __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* _
     }
 }
 
+// gfx906's way into the split read: the S-slice down above, then this - the per-slice partials and sums of squares
+// become the read's usual lo / rs / inject_out, so the fast up kernel (the same one the default read uses) runs
+// afterwards.  Without it every up block recomputes lo from `part` for itself: 160 blocks x HC x S x LR floats a token,
+// which at S = 5 is more traffic than the up projection's weights (measured: up 41.0 us here against 28.3 through this
+// kernel, T = 3, cold).
+template <int S>
+__global__ void __launch_bounds__(THREADS) gr_v3_finish_kernel(GrMulti m, const float* __restrict__ part,
+                                                               const float* __restrict__ ssg) {
+    __shared__ float rsS[kFusedGrMaxT][HC];
+    const int t = threadIdx.x;
+    const int T = m.T;
+    const int k0 = blockIdx.x;   // one block a token: a single block for all of them measured 28 us (T = 3, cold)
+    if (t < HC) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int h = 0; h < S; ++h) ss += ssg[(k0 * HC + t) * S + h];
+        const float r = rsqrtf(ss / (float) N + m.a[k0].eps);
+        rsS[k0][t] = r;
+        m.a[k0].rs[t] = r;   // the up kernel reads the scale from here
+    }
+    __syncthreads();
+    for (int r = t; r < LR; r += THREADS) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int h = 0; h < S; ++h) p += part[(((size_t) k0 * HC + c) * S + h) * PR + r];
+            sum = fmaf(rsS[k0][c], p, sum);
+        }
+        const float x = sum / (float) HC;
+        m.a[k0].lo[r] = x / (1.0f + __expf(-x));
+    }
+    if (t < HC && m.a[k0].w_inject != nullptr) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int h = 0; h < S; ++h) p += part[(((size_t) k0 * HC + c) * S + h) * PR + LR + t];
+            sum = fmaf(rsS[k0][c], p, sum);
+        }
+        m.a[k0].inject_out[t] = sum;
+    }
+}
+
+#if 0   // the single-block form, kept for the record: 28 us of latency at T = 3
+__global__ void __launch_bounds__(THREADS) gr_v3_finish_kernel_old(GrMulti m, const float* __restrict__ part,
+                                                               const float* __restrict__ ssg, int S) {
+    __shared__ float rsS[kFusedGrMaxT][HC];
+    const int t = threadIdx.x;
+    const int T = m.T;
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+        for (int h = 0; h < S; ++h) ss += ssg[t * S + h];
+        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        rsS[k][c] = r;
+        m.a[k].rs[c] = r;   // the up kernel reads the scale from here
+    }
+    __syncthreads();
+    for (int i = t; i < T * LR; i += THREADS) {
+        const int k = i / LR, r = i - k * LR;
+        float sum = 0.0f;
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+            for (int h = 0; h < S; ++h) p += part[(((size_t) k * HC + c) * S + h) * PR + r];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        const float x = sum / (float) HC;
+        m.a[k].lo[r] = x / (1.0f + __expf(-x));
+    }
+    if (t < T * HC) {
+        const int k = t / HC, cc = t - k * HC;
+        if (m.a[k].w_inject != nullptr) {
+            float sum = 0.0f;
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+                for (int h = 0; h < S; ++h) p += part[(((size_t) k * HC + c) * S + h) * PR + LR + cc];
+                sum = fmaf(rsS[k][c], p, sum);
+            }
+            m.a[k].inject_out[cc] = sum;
+        }
+    }
+}
+#endif
+
 template <int S, int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
@@ -2378,8 +2465,18 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             const int limit = optin > 0 ? optin : 48 * 1024;
             const int need1 = (int) (kFusedGrMaxT * N * sizeof(float)), need6 = (int) (6 * N * sizeof(float)),
                       need5 = (int) (5 * N * sizeof(float)), need2 = need1 / 2;
+            // gfx906 (a 64 KB opt-in limit, so S = 1 never fits and the #375 note below would keep the default read):
+            // five column slices are 12.3 KB at kFusedGrMaxT tokens and its scratch (T x HC x S x PR) still fits the
+            // caller's T x D floats, so the widened grid - 41 x HC x S blocks instead of 41 - is reachable there.
+            // The slice count must divide N / 8 / 32 (the uint4 chunks per lane) exactly: 1, 2 and 5 for N = 2560.
+            const bool fit5 = need1 / 5 * 5 == need1 && (need1 / 5) <= limit &&
+                              (size_t) kFusedGrMaxT * HC * 5 * PR + (size_t) kFusedGrMaxT * HC * 5 <= (size_t) kFusedGrMaxT * D &&
+                              cudaFuncSetAttribute(gr_down_v3_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, need1 / 5) == cudaSuccess;
             int split = -1;
-            if (need1 <= limit &&
+            if (fit5) {
+                cudaFuncSetAttribute(gr_down_v3_kernel<5>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                split = 5;
+            } else if (need1 <= limit &&
                 cudaFuncSetAttribute(gr_down_v3_kernel<1, kFusedGrMaxT, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, need1) == cudaSuccess &&
                 cudaFuncSetAttribute(gr_down_v3_kernel<1, 6, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, need6) == cudaSuccess &&
                 cudaFuncSetAttribute(gr_down_v3_kernel<1, 5, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, need5) == cudaSuccess) {
@@ -2397,6 +2494,10 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
                 // (graph replay vs direct call) - such a card keeps the default read until that split is fixed
                 std::fprintf(stderr, "strata: STRATA_GR_V3=1 needs the two-half split on this card, which fails its "
                                      "checks (#375): the default read is used\n");
+            else
+                std::fprintf(stderr, "strata: STRATA_GR_V3=1: this card cannot hold the split read's activations "
+                                     "(%d KiB at %d tokens, its limit is %d KiB): the default read is used\n",
+                             need1 >> 10, kFusedGrMaxT, limit >> 10);
             cudaGetLastError();   // drop any error the attempts left behind
             split3[dev3] = split;
         }
@@ -2404,10 +2505,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     const int split = v3 && dev3 >= 0 && dev3 < 64 && a[0].s_down == nullptr && a[0].s_up == nullptr ? split3[dev3] : -1;
     if (split > 0) {   // 2 kernels; scratch = partials + sums of squares
         float* part = xn_scratch;
-        float* ssg = xn_scratch + (size_t) n_tok * HC * 2 * PR;   // room for S = 2
+        float* ssg = xn_scratch + (size_t) n_tok * HC * (size_t) split * PR;   // after the partials, one per slice
         const size_t sm = (size_t) n_tok * (N / split) * sizeof(float);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
-        if (split == 2) gr_down_v3_kernel<2><<<dim3(LR / WARPS + 1, HC * 2), THREADS, sm, st>>>(m, part, ssg);
+        if (split == 5) gr_down_v3_kernel<5><<<dim3(LR / WARPS + 1, HC * 5), THREADS, sm, st>>>(m, part, ssg);
+        else if (split == 2) gr_down_v3_kernel<2><<<dim3(LR / WARPS + 1, HC * 2), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 1) gr_down_v3_kernel<1, 1, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 2) gr_down_v3_kernel<1, 2, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 3) gr_down_v3_kernel<1, 3, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
@@ -2416,7 +2518,10 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         else if (n_tok == 6) gr_down_v3_kernel<1, 6, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         else gr_down_v3_kernel<1, kFusedGrMaxT, false><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-        if (split == 2) gr_up_v3_kernel<2><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        if (split == 5) {
+            gr_v3_finish_kernel<5><<<n_tok, THREADS, 0, st>>>(m, part, ssg);
+            gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        } else if (split == 2) gr_up_v3_kernel<2><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         else if (n_tok == 1) gr_up_v3_kernel<1, 1, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         else if (n_tok == 2) gr_up_v3_kernel<1, 2, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         else if (n_tok == 3) gr_up_v3_kernel<1, 3, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
