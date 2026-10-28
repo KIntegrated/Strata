@@ -498,3 +498,27 @@ cold only; each arm one boot, baseline re-measured in the same sessions):
   of their stack (vendoring mx-llama.cpp's `src/prefill/rp/` into our newer tree), and the numbers above say the F16
   switch is where most of the +30% comes from.
 
+### 2026-10-28: mx-llama.cpp's repacked GEMM (janus-reith's `STRATA_PF_RP`) - vendored, not yet live
+
+The fork's repacked expert GEMM is mx-llama.cpp's (MIT), vendored in `src/prefill/rp/` (2,452 lines: `repack-common.cuh`,
+`repack-kernels.cuh`, `repack-convert.cuh`, `repack-iq3.cuh`, `repack-iq4xs.cuh`) plus its glue `src/prefill/rp_moe.cu`
+(402 lines: the repack of a gathered expert, the routing tables, the launch) and `include/strata/prefill/rp_moe.hpp`.
+
+**Vendored into `/local/git/strata-main` (commit `9dc81e86`)**: the sources are in the tree, `rp_moe.cu` compiles into
+`strata_mmq`, and nothing calls it - the prompt path still runs llama.cpp's MMQ.
+
+**What the hook needs** (janus-reith `6a09745`, `ddff71c`, `d28018f`): inside the prompt loop, `rp_gu` / `rp_d` beside
+the MMQ products for a supported type, `slot_gu` / `slot_d` from `rp::matrix_bytes` in place of `mmq_gub` / `mmq_db`,
+`rp::gather_group_*` in place of `mmq::gather_native`, and the group buffers sized for repacked slots
+(`rp::sized()`). Its diff applies to this tree (v0.2.7) with two small conflicts, but **the runtime wiring is wrong
+here**: with `STRATA_PF_RP=1 STRATA_PF_RP_CHECK=1` (the fork's own bitwise check against MMQ) every group came back
+**all zero**, then +-inf, and the prompt produced no text - the repacked slots are never written on this tree's gather,
+which has since grown the streamed walk (`gg_ents`, `cur_entry`) and `wmma_l` that the fork's v0.1.45 loop does not
+have. Reverting the hook left the tree building and behaving exactly as before (the vendored sources are inert).
+
+**Is it worth finishing?** The fork's +30% prompt is its whole stack; ours already has +22% of it from
+`STRATA_HIP_PROMPT_F16=1` alone, and its next piece, the dense int8 MMQ, measured **nothing** on this pack. So the
+repacked expert GEMM is chasing the remainder - a few percent of prompt processing - against a rewrite of the
+gather/flush/product path in a 7,100-line function. Worth doing when prompt speed matters more than decode (65K
+contexts on this box), not before.
+
