@@ -453,3 +453,45 @@ projection restructured around fewer barriers - a per-token LDS stage, or an act
 windows that dominate here - not another knob. Everything measured so far says the payoff of that rewrite is 0.5-1 ms
 of an 18 ms stage, i.e. **1-5% decode**, and it should be scoped against the other 78% of the window first.
 
+## 2026-10-28: janus-reith/strata-gfx906 - what that fork does, and the +22% we get from one of its switches
+
+`/local/git/strata-fork` (fork of upstream v0.1.45, last commit 2026-10-18). Its own numbers, 2x MI50 32 GB, IQ3_S,
+`--prefill 4096`, prompt / decode tok/s: 8K **526 / 57.4 -> 699 / 58.4**, 32K **709 / 58.0 -> 925 / 60.8**, 128K
+**736 / 54.7 -> 947 / 54.8** (+33 / +30 / +29%). Its own sentence: "Generation speed stays the same" - the whole fork
+is the *prompt* path.
+
+What it changes, in its own commits:
+
+| part | switch (default ON there, `=0` turns it off) | what it is |
+|---|---|---|
+| repacked expert GEMM | `STRATA_PF_RP` | mx-llama.cpp's int8 repacked IQ3_XXS / IQ3_S / IQ4_NL expert GEMM vendored into `src/prefill/rp/` (MIT), bitwise equal to the MMQ path |
+| dense projections in int8 | `STRATA_DENSE_MMQ` | `Gemm::native_mmq` compiled onto the gfx906 build (`#if defined(STRATA_PREFILL_MMQ) \|\| defined(STRATA_HIP_GFX906)`), plus a new `STRATA_DENSE_MMQ_SKIP` (default `attn_k.,attn_v.`) that keeps K/V on FP16 "which keeps the draft head's acceptance" |
+| dense repacked GEMM | `STRATA_DENSE_RP` | Q8_0 / Q5_K / Q6_K / IQ4_NL / IQ4_XS through the repacked GEMM |
+| K-quant MMQ kernels | `STRATA_MMQ_KQ` | upstream's opt-in K-quant MMQ instances |
+| FP16 prompt GEMMs | `STRATA_HIP_PROMPT_F16` | upstream's opt-in (#835); their comment on it: "reads long prompts about 2x faster" on RDNA2, and it is **not bit-identical** (each 16-bit GEMM's output is rounded to FP16) |
+
+All five are turned on for gfx906 with `setenv(..., 0)` in `main()` (`src/program/generate.cpp`), so an explicit setting
+wins. Also IQ4_NL experts on gfx906, two upstream build fixes, and an unrelated `system_to_user` option.
+
+**Measured here** (our 2x MI50 32 GB, IQ3_S pack, E8 config = mode 8 + pipeline + penalties off, our harness, 3 runs,
+cold only; each arm one boot, baseline re-measured in the same sessions):
+
+| arm | 4K prefill | 4K decode | 32K prefill | 32K decode |
+|---|---|---|---|---|
+| baseline | 390.4 | 65.09 | 657.4 | 63.60 |
+| `STRATA_HIP_PROMPT_F16=1` | **475.6 (+22%)** | 63.52 | **803.1 (+22%)** | 63.20 |
+| `STRATA_MMQ_KQ=1` alone | 390.3 | 65.10 | 658.1 | 63.67 |
+| `STRATA_MMQ_KQ=1` (control, before) | 390.4 | 65.09 | 657.4 | 63.60 |
+| F16 + `STRATA_DENSE_MMQ=1` | 477.2 (+22%) | 64.97 | 807.4 (+23%) | 63.65 |
+| F16 + dense MMQ + KQ | 476.5 (+22%) | 67.91 | 807.8 (+23%) | 61.28 |
+
+- **One switch, `STRATA_HIP_PROMPT_F16=1`, is +22% prompt processing at both lengths** on our build (v0.2.7), decode
+  unchanged. It is upstream code, opt-in because it rounds each prompt GEMM's output to FP16; the fork defaults it on.
+- `STRATA_DENSE_MMQ=1` (upstream code as well - our gfx906 build already compiles `native_mmq`, the log line is
+  "prefill gemm: dense MMQ on") adds nothing on top of F16 here: this pack's dense weights are Q8_0/Q4_K, and the FP16
+  path after the switch is already the fast one.
+- `STRATA_MMQ_KQ=1` is inert for an IQ3_S pack (no Q5_K/Q6_K dense tensors).
+- Not ported: `STRATA_PF_RP` / `STRATA_DENSE_RP`, the fork's vendored repacked int8 GEMMs. That is the remaining piece
+  of their stack (vendoring mx-llama.cpp's `src/prefill/rp/` into our newer tree), and the numbers above say the F16
+  switch is where most of the +30% comes from.
+
