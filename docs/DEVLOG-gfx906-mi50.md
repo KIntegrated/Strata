@@ -404,3 +404,52 @@ about +10%. Also closed for this config: `STRATA_HC_REQ8` (int8 HC weights, 0.56
 by design ("does not support a layer split yet"), so the one 2x byte reduction on the table is not available to a
 two-card run.
 
+### 2026-10-28: the first pass at the GR kernels - what shipped, and the roofline that reframes it
+
+**Shipped** (`strata-main` /local/git/strata-main, branch `gfx906-latest-fix`, commit `a8e15079`, opt-in
+`STRATA_GR_V3=1`, `gr_parity` with `STRATA_GR_FAST=0`: 0 failures, default paths untouched):
+
+- The opt-in split read (`STRATA_GR_V3`, 41 blocks -> 41 x HC x S) now runs on this card at all: its down projection
+  needs `T x N` floats of dynamic LDS (61 KB at 6 tokens) which a 64 KB opt-in card cannot stage, so the check declined
+  and the default read ran (that is the "fails its checks (#375)" line every earlier attempt printed). The split count
+  now falls back 5 -> 2 -> 1 and takes the largest that fits both the card and the caller's scratch; five slices are
+  12.3 KB, and the per-slice sums moved off a hardcoded "room for S = 2" offset. This **folds the norm pass in**
+  (11.0 us of the read -> 0).
+- `gr_v3_finish_kernel` (one block a token; a single block for all tokens measured **28 us** of latency) turns the
+  partials into `lo` / `rs` / `inject_out`, so the split read can use the same fast up kernel as the default read - the
+  v3 up kernel recomputes `lo` in every one of its 160 blocks (5 x HC x LR floats a token), which cost +12.7 us.
+
+Measured with `fused_gr_bench`, cold weights, 16 sets: read **64.6 -> 59.7 us** at T=3 (T=1: 49.6 -> 45.2, T=6:
+96.0 -> 95.5). End to end that arithmetic is ~1.5% of a window, and a 4K arm measured 65.81 against 65.29 for the
+control - inside the arm's own spread. **So this is a ~1% lever, not the 10% the bandwidth ratio suggested.**
+
+**Why, from a bare-streaming probe** (`/local/tmp/strata906/hc_stream.cc`: the same 6.25 MB, 320 rows x 10,240 bf16,
+the same grid shape, weights only):
+
+| slices (grid) | 1 quadruple in flight per lane | 2 | 4 |
+|---|---|---|---|
+| 1 (41 blocks, the engine's shape) | 24.3 us / 270 GB/s | 16.4 / 400 | **13.4 / 489** |
+| 2 | 15.3 / 429 | 12.7 / 514 | **12.2 / 539** |
+| 5 | 22.4 / 292 | 19.4 / 337 | 18.6 / 353 |
+| 20 | 17.0 / 384 | 14.3 / 458 | 15.9 / 411 |
+
+Three facts come out of it, and they decide the shape of any future work:
+
+1. **In-flight depth is the lever, not bandwidth**: at the *same* grid, 4 independent 16 B loads a lane take the read
+   from 270 to 489 GB/s (-45%).
+2. **The grid is not the lever**: 1, 5 and 20 column slices all sit between 270 and 460 GB/s; the engine's split-down
+   variants in the bench agree (staged 30.1 us, K-split 30.4, v3 five-slice 28.5 at T=3).
+3. **The read is not bandwidth-bound at all**: halving the weight bytes (the Q8_0 hyper-connection weights, `f == 2` in
+   the bench) changes nothing at T=3 (65.1 vs 64.5). Which also means `STRATA_HC_REQ8` would buy VRAM, not speed.
+
+The engine's staged kernel already has 5 quads of weight loads in flight per lane (HQ = 5), so it is not short of depth
+either: what costs it the difference is the LDS staging dance - 8 tiles, twice `__syncthreads()` a tile, ~16 barriers a
+read - against a probe that has none. Its LDS budget is the binding constraint (2 buffers x T x 1,280 floats = 61 KB at
+6 tokens, i.e. the whole 64 KB), which is why the tiling exists: the alternative, letting each of 320 warps read the
+40 KB activation from L2 itself, is 77 MB of L2 traffic at T=3, worse than the barriers.
+
+So the remaining headroom in this group is real (219 GB/s against a 490-540 GB/s stream) but it needs the down
+projection restructured around fewer barriers - a per-token LDS stage, or an activation in registers for the small-T
+windows that dominate here - not another knob. Everything measured so far says the payoff of that rewrite is 0.5-1 ms
+of an 18 ms stage, i.e. **1-5% decode**, and it should be scoped against the other 78% of the window first.
+
