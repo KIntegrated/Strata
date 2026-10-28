@@ -599,3 +599,37 @@ nothing for the second slot to overlap with. It stays useful for *responsiveness
 other) - the run config keeps it as asked - but a single interactive user is better served by one slot with
 `--pipeline-windows 2` (65 tok/s against 55).
 
+### 2026-10-28: the vision tower on the GPU (gfx906), and back to one slot
+
+`tools/vision`'s CMake has four backends; only two concern this box:
+
+| build | program | here |
+|---|---|---|
+| default (CPU, AVX2-baseline or native) | `strata-vision` | **3501 ms** for one picture (276 image tokens), 8 threads, no VRAM |
+| `-DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_ARCHS=gfx906` | `strata-vision-hip` | **199 ms** for the same picture (**17.6x**), ~1.5 GB of VRAM next to the engine |
+| `-DSTRATA_VISION_CUDA=ON` / `SYCL` / Metal | NVIDIA / Intel / Mac only | not this box |
+
+Both built here from the pinned llama.cpp; the HIP one is a plain ggml-hip build for gfx906, so nothing in the tree
+needs changing - upstream's "images not done on gfx906" (docs/AMD_HIP.md) is about *nobody having run it*, not about a
+missing path. Wired as the config's `"vision": {exe: ...strata-vision-hip, cpu_exe: ...strata-vision, gpu: true,
+cuda_device: 0, max_tokens: 1024}`: the server starts the GPU reader and **falls back to the CPU reader by itself** if
+it cannot start (another program holding the VRAM), which is the reason to name both.
+
+Two changes that came with it: `--vram-reserve-mib 2000` (was 600) so the tower always has room - the expert cache
+still ended at **13,312 + 11,264 = 24,576 slots, 100% of the profiled pairs**, i.e. the reserve cost nothing - and
+`max_tokens: 1024` instead of the CPU's 300 (llama.cpp's own warning: Qwen-VL wants at least 1024 image tokens for
+grounding; encoding is cheap enough now).
+
+Verified through the server: `code4217.png` -> "4217" (372 prompt tokens, 3.0 s wall), `big1024.png` -> an invoice read
+verbatim (1,046 image tokens, 6.5 s wall, the 1,024-token cap now reached).
+
+**Back to one slot** as asked: `--batch` removed, so `--pipeline-windows 2` is live again. `cfg/SERVE1.json`, the same
+256K and the same vision section. Measured, cold runs, 3 runs:
+
+| | 4K | 32K |
+|---|---|---|
+| prefill tok/s | 437.0 | 789.4 |
+| decode tok/s | **64.50** | **63.20** |
+
+against 433.5 / 54.90 and 788.1 / 54.10 with two slots - the pipeline is back and the second slot's cost with it.
+
