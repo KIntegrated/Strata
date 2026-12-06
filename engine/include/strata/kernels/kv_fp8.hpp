@@ -13,6 +13,10 @@
 // format): kv_fp8_enabled() is what `QsaAttnPools::fp8` takes at construction and what the INT8 append / gather launchers read.
 #pragma once
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_runtime.h>   // __host__/__device__/__forceinline__; on the gfx906 build this is the compat shim
+#endif
+
 #include <cstdint>
 #include <cstring>
 
