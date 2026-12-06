@@ -659,3 +659,62 @@ Result: `ninja -C build-906-main strata strata-device` = **89/89, no failures** 
 MI50 (~32 GiB free seen, arena/over-allocation checks pass). Not yet done: a model load on the new binary (it is a
 much newer engine than the 0.2.7 one we benchmarked) and any measurement.
 
+### 2026-12-06: the box changed, the tracker paid off, and the 4-card load lottery
+
+**The machine is not the one this log was written on.** It now has **four** MI50s (4 x 32 GB = 128 GB VRAM) and only
+**15 GiB of system RAM** (was 46 GiB), uptime ~12 h, `/local` 35 GB free, `/biglocal` (Kingston SATA) 190 GB free. The
+model GGUFs have moved off `/biglocal` to NFS (`/data/models/strata/IQ3_S/`, shard 1 54.8 GB + shard 2 28.8 GB PLE) -
+they are now copied back to `/biglocal/strata/models/IQ3_S/` (both sizes verified) because every load reads them and the
+PLE table is read per token.
+
+**Latest upstream main builds for gfx906** (`origin/main` `209be8e61`, 9,689 commits past our base, `app/|engine/|terminal/`
+layout). The documented recipe does not configure as printed; branch `gfx906-main-build` (commit `d3a50c04d`) has four
+fixes - inkling2's `enable_language(CUDA)` under `STRATA_ENABLE_CUDA` (needs `AND NOT STRATA_HIP_GFX906`), `kv_fp8.hpp`
+using `__host__/__device__/__forceinline__` before any runtime header, `peer_experts.cpp`'s CUDA-only P2P probe, and three
+missing `cudaError*` mappings. Result: `ninja strata strata-device` 89/89, `strata 0.1.75.2`, `--families` = `qwen4exp`,
+`strata-device --selftest` OK.
+
+**The tracker has the whole gfx906 scene, and it is unmerged.** Our four fixes are essentially **PR #8409** (opened the
+same day: same inkling2 guard, same peer_experts guard, plus `cudaErrorInvalidValue`, a `__forceinline__` fallback and a
+`STRATA_NO_KV_FP8` geometry opt-out); the nvcc stop is **issue #7787**. Also open: **PR #5361** "gfx906 performance
+branch - fastest known 4xMI50 Flash-Next numbers" (0.2.7 + 21 commits: vendored mx-llama repacked GEMM prefill stack,
+MMVQ/DPP decode kernels, a `--prefill-pipe` that stops a layer-split prefill from running one card at a time; claims
+125 tok/s decode, 1,250 tok/s prefill-8K, 1,766 tok/s prefill-32K, on 4x MI50 with **250 GB RAM**), **PR #6622** (the
+same "rp prompt-path stack" as a graft), **#6414/#7272/#7273/#8331/#8430/#8124** (reference build, P2P compat macros,
+iq_kernels, q4_lite configure, HIP dequant, OSP pipeline), **#6838** (2x MI50 decode regression 0.2.18 -> 0.2.20),
+**#8410** (today's MI50 32 GB Qwen4-35B benchmark). Our own build fixes are therefore worth folding into #8409 rather
+than re-filing.
+
+**PR #5361 builds here unpatched** (worktree `/local/git/strata-5361`, `build-int6`, 165/165 targets, the old 0.2.7
+recipe with `-DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++` and the pinned llama.cpp). It also serves the model -
+a single card answers the smoke prompt correctly (`\n\n thinking\nThe user wants me to...`, thinking on, 1 GPU).
+
+**The blocker: the multi-GPU expert-cache fill is a lottery on this boot.** `ExpertCache::fill_slot_blocking:
+unspecified launch failure` (`hipErrorLaunchFailure`) on the 2nd..4th card, at a varying pair index, in the newest
+engine, in the int6 branch, and in the **old October binary that passed the same 2-card load** - so not an engine
+regression:
+
+| # | engine | files | GPUs | cache fill |
+|---|---|---|---|---|
+| 1 | main 0.1.75.2 (new server) | NFS | 4 | CUDA2 failed @ 770 |
+| 2 | main 0.1.75.2 (new server) | NFS | 4 | CUDA3 failed @ 839 |
+| 3 | main 0.1.75.2 (new server) | NFS | 2 | CUDA1 failed @ 635 |
+| 4 | int6 (old server) | NFS | 4 | CUDA2 failed @ 5398 |
+| 5 | **old October binary** (used to pass) | NFS | 2 | CUDA1 failed @ 2520 |
+| 6 | int6 standalone `--serve` | **local** | 4 | **PASS - 4 x 6,144 slots, 24,576 pairs, 206 MB/s** |
+| 7 | int6 (old server) | local | 4 | CUDA1 failed @ 2221 |
+| 8 | int6 (old server, `STRATA_FILL_AHEAD=0`, 12 GB memory limit) | local | 4 | CUDA1 failed @ 1032 |
+| 9 | int6 standalone, same mitigations | local | 4 | failed @ 5200 (first stage) |
+
+Controls that rule out the obvious: each card **alone** loads and generates (cards 0, 2, 3 probed, `--expert-cache
+4096`), and a standalone HIP program (`/local/tmp/strata906/filltest.cc`) does 4 x 11 GiB of pinned->device copies
+(1.8 MB chunks, as the fill does) on all four cards **sequentially and concurrently with 0 failures**. Transfer itself
+is fine; the engine's load path is what trips, and it trips intermittently - the documented **weight-load lottery
+wedge** class (`vllm-gfx906-mobydick/docs/gfx906/degradation.md` #68-#71), now logged there for 2026-12-06. Next step is
+a host reboot, then the 4-card load again with everything local.
+
+Two more notes: `ssh kread@rtx5070` is refused (`publickey,password` - no key for this host; the model copy to
+`/biglocal` was finished from NFS anyway), and the engine's own memory guard reports `limit 15.5 GiB, floor 2560 MiB`
+on this 15 GiB box, which is the reason `--mmap-experts` (not `--resident-experts`) is the only sensible expert source
+here.
+
