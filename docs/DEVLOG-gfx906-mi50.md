@@ -633,3 +633,29 @@ verbatim (1,046 image tokens, 6.5 s wall, the 1,024-token cap now reached).
 
 against 433.5 / 54.90 and 788.1 / 54.10 with two slots - the pipeline is back and the second slot's cost with it.
 
+### 2026-12-06: latest upstream main builds for gfx906 (four fixes)
+
+`origin/main` `209be8e61` ("Merge Control 0.1.75.2 ...") - 9,689 commits past our base `82f46a8`, the tree now laid
+out as `app/ | engine/ | terminal/`. The documented gfx906 recipe does **not** configure as printed:
+
+```sh
+cmake -S engine -B build-906-main -G Ninja -DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++
+```
+
+Four breakages, all in code that is new since 0.2.7, all of them of the class PR #1083 fixed (a gfx906 build defines
+`STRATA_HIP_GFX906` (and, for it, `STRATA_ENABLE_CUDA`), never `STRATA_USE_HIP`, and has no nvcc). Branch
+`gfx906-main-build`, commit `d3a50c04d`:
+
+| where | what | fix |
+|---|---|---|
+| `engine/src/inkling2/CMakeLists.txt` | `enable_language(CUDA)` + `find_package(CUDAToolkit REQUIRED)` under `if(STRATA_ENABLE_CUDA)`: configure dies "Failed to find nvcc" | add `AND NOT STRATA_HIP_GFX906` (the idiom already used in the root `CMakeLists.txt` and `cmake/backends/cuda.cmake`) |
+| `engine/include/strata/kernels/kv_fp8.hpp` (new FP8 KV path) | uses `__host__ __device__ __forceinline__` before any CUDA/HIP runtime header is in scope (`qsa.cu` includes `kv_stream.hpp -> qsa_decode_attn.hpp -> kv_fp8.hpp` ahead of its own `<cuda_runtime.h>`); nvcc force-includes `host_defines.h`, a HIP build gets `hip_runtime.h` from hipcc, the compat build got neither | include `<cuda_runtime.h>` under `__CUDACC__ \|\| __HIPCC__` |
+| `engine/src/core/peer_experts.cpp` | `p2p_topology_safe`'s CUDA-only PCIe probe uses `cudaDeviceGetP2PAttribute`, `cudaDevP2PAttrNativeAtomicSupported`, `cudaDeviceGetPCIBusId` under `#if !defined(STRATA_USE_HIP)` | same gate: `&& !defined(STRATA_HIP_GFX906)` - the wave32 HIP path already returns true there and `p2p_copies_data()` still tests the copy before P2P is used |
+| `engine/include/strata/platform/hip_compat/strata_hip.h` | `cudaErrorInvalidValue` (gdn_chunk.cu; `cudaErrorNotSupported`, `cudaErrorUnknown` used elsewhere) unmapped | three `#define`s |
+
+Result: `ninja -C build-906-main strata strata-device` = **89/89, no failures** (log `/local/tmp/strata906/build906main.log`);
+`build-906-main/strata --version` -> `0.1.75.2`, `--families` -> `qwen4exp`, and `strata-device --selftest` is OK on an
+MI50 (~32 GiB free seen, arena/over-allocation checks pass). Not yet done: a model load on the new binary (it is a
+much newer engine than the 0.2.7 one we benchmarked) and any measurement.
+
