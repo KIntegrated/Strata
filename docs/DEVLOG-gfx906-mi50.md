@@ -754,3 +754,9 @@ A retry supervisor (`/local/tmp/strata906/serve_retry2.sh`, unit `strata-retry2`
 one survives and then runs the smoke test and a 256-token timing; with ~1-in-3 odds that is the only way to serve on
 this box today.
 
+**Update, end of the day:** by 16:40 the count was **11 starts, 9 wedged, 2 passed** (9 kernel resets: 15:11, 15:17,
+15:46, 16:02, 16:06, 16:12, 16:20, 16:28, 16:37 - cards `06:00.0` and `0c:00.0` mostly, once `09:00.0`). The 2-card
+split wedges too (CUDA1 failed at pair 10,226 of 12,288 after CUDA0 had filled 12,288 in 213 s), so it is not the
+number of stages. Both passes were **standalone** `--serve` starts (which load and exit); every **server** start failed
+(6 of 6), so the supervisor's next variable is the parent process/environment the server gives the engine.
+
