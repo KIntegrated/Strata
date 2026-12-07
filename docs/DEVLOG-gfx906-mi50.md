@@ -785,3 +785,22 @@ root-caused here; otherwise it is an upstream report with the kernel log plus th
 
 The retry supervisor keeps trying (`strata-retry2`), because the same binary does start cleanly often enough to serve.
 
+### 2026-12-07 (evening): torch/rocBLAS does not wedge; the start lottery got worse
+
+A framework-level cross-check, to test the "it is ROCm/gfx906, not Strata" hypothesis with a second stack:
+`/local/tmp/strata906/torch_mg_stress.py` (torch 2.13.0+gfx906 from the vLLM venv) holds 12 GiB per card, writes it in
+2 MB slices from a pinned host tensor (the fill's copy shape), and runs 2048x2048 fp16 matmuls between batches. Two
+cards, 8 minutes: **265,902 copies = 531 GB per device, 0 failures, no GPU reset**. So plain framework-level multi-card
+copies + rocBLAS work is fine on these cards. (An earlier run of the same script *did* die with
+`c10::AcceleratorError`, but that was collateral: it ran on cards 2-3 while a Strata start wedged card 1 (`06:00.0`) on
+19:19:22 - the reset is what killed the process. The lesson is to keep the two off the same box at once, not that the
+test is unstable.)
+
+The failure signature is still the same one the vLLM work on this box records (`degradation.md` #68-#71, #111: a
+`HwException`/`hipErrorLaunchFailure` during weight loads), so it reads as platform/driver fragility around big weight
+loads rather than anything specific to Strata's fill code - and the wedge rate has become much worse than earlier in
+the day: **0 successes in 8 four-card attempts** (plus the morning's 2 in 11), 28 kernel resets in total. The
+monitoring loop tries the 4-card, 4-card+`GPU_MAX_HW_QUEUES=1`, 2-card and 2-card+knob arms in turn, and on a start
+that holds it benchmarks 4K and 32K prompts client-side (`bench_stream.py`: TTFT, prefill tok/s, decode tok/s) and
+leaves the server running.
+
