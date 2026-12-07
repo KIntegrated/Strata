@@ -718,3 +718,39 @@ Two more notes: `ssh kread@rtx5070` is refused (`publickey,password` - no key fo
 on this 15 GiB box, which is the reason `--mmap-experts` (not `--resident-experts`) is the only sensible expert source
 here.
 
+### 2026-12-07: a power cycle does not clear it - the fill half-wedges a card (kernel evidence)
+
+The box was power cycled (boot 13:07, `/biglocal` now holds both shards, 116 GB free). The failure is not boot state and
+not an engine version: **9 four/two-card starts after the cycle, 7 wedged, 2 passed.** The kernel says what it is, for the
+first time:
+
+```
+Dec 07 15:17:36 mi50-01 kernel: amdgpu 0000:06:00.0: GPU reset begin!. Source:  4
+Dec 07 15:17:38 mi50-01 kernel: amdgpu 0000:06:00.0: GPU reset succeeded, trying to resume
+Dec 07 15:17:38 mi50-01 kernel: amdgpu 0000:06:00.0: VRAM is lost due to GPU reset!
+Dec 07 15:17:39 mi50-01 kernel: amdgpu 0000:06:00.0: Fence fallback timer expired on ring comp_1.0.0
+Dec 07 15:17:39 mi50-01 kernel: amdgpu 0000:06:00.0: [drm] device wedged, but recovered through reset
+```
+
+Five resets in the window, on PCI `06:00.0` and `0c:00.0` (cards 1 and 3) - a **half-wedge (Source 4, recovered, VRAM
+lost) on the compute ring**, which the engine sees as `hipErrorLaunchFailure` from the very next `hipMemcpy` in
+`ExpertCache::fill_slot_blocking`. `journalctl -k` is the only way in (`dmesg` is not readable for this user). All four
+cards negotiate Gen4 x16 with zero AER correctable counters, so the links look nominal.
+
+Mitigations tried, each still failing at least once: no GPU telemetry (`STRATA_NO_TELEMETRY=1`, a local patch - the
+server's amdsmi sampler runs during the load), no fill read-ahead (`STRATA_FILL_AHEAD=0`), `--memory-limit-mib 12000`,
+`--prefill 1024`, local model files, and **no hipBLAS warmup thread** (`STRATA_NO_WARM=1`, a local patch to
+`generate.cpp:6398` - the warmup submits compute work from a thread while the fill copies). Two standalone starts
+passed with plain settings (`--serve` directly, all four cards, 4 x 6,144 slots, 230-236 MB/s), so the winning
+configuration exists, it just does not win reliably.
+
+Controls that keep this pointed at the fill path and not at the box's DMA: single-card loads are fine (cards 0, 2, 3),
+and the standalone HIP program `/local/tmp/strata906/filltest.cc` copies 4 x 11 GiB pinned->device in 1.8 MB chunks, on
+all four cards, sequentially **and** concurrently, with 0 failures. What is different about the engine's fill is not yet
+isolated; what is different about a wedged start is that the card's compute ring stops responding and the driver resets
+it (`Source: 4`).
+
+A retry supervisor (`/local/tmp/strata906/serve_retry2.sh`, unit `strata-retry2`) loops 2-card then 4-card starts until
+one survives and then runs the smoke test and a 256-token timing; with ~1-in-3 odds that is the only way to serve on
+this box today.
+
