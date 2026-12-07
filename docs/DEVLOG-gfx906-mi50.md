@@ -760,3 +760,28 @@ split wedges too (CUDA1 failed at pair 10,226 of 12,288 after CUDA0 had filled 1
 number of stages. Both passes were **standalone** `--serve` starts (which load and exit); every **server** start failed
 (6 of 6), so the supervisor's next variable is the parent process/environment the server gives the engine.
 
+### 2026-12-07 (later): a 4-card mimic of the fill does not wedge
+
+`/local/tmp/strata906/filltest2.cc` adds to the copy test everything the engine's start has that the first version
+lacked: a compute kernel every 32 copies on each device, hipBLAS warmup threads (varied-size SGEMMs, the
+`warm_gemm_libraries` mimic) on all four devices at once, a **pageable** 256 MB host source memcpy'd into the pinned
+staging before each chunk, and a 200 MB/s rate limit (the engine's fill runs at disk speed, ~60-250 MB/s).
+
+Result of `--mode=all --gib=11 --chunk-kb=1817 --mbps=200 --hostread=1 --warm=4`:
+
+```
+gemm dev 0..3: 219,829 / 228,414 / 221,310 / 220,334 sgemms
+dev 0..3: 6,349 copies x 1,817 KB = 11,265 MB in ~195 s (60 MB/s)
+failures: 0 total copies: 25,396        resets before 16, after 16
+```
+
+So copies + interleaved compute + hipBLAS warmup on all four cards, for the same volume and at the same rate, is a
+35-minute-equivalent (4 x 195 s) clean run **with no GPU reset**. The engine's wedges are therefore not explained by
+the fill's copy volume, rate, or the presence of concurrent compute/warmup work. What is left to differ: the engine's
+own streams (its fill uses `hipMemcpy` on its own stream rather than the null stream), the captured CUDA graphs and
+sessions allocated before the fill, the read-ahead threads that touch the pack file (`madvise`/reads), the per-stage
+threads, and the KV/arena allocations. A ROCm-level trace of a wedging engine start is the next step if this is to be
+root-caused here; otherwise it is an upstream report with the kernel log plus this negative reproducer.
+
+The retry supervisor keeps trying (`strata-retry2`), because the same binary does start cleanly often enough to serve.
+
