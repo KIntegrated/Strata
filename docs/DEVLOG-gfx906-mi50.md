@@ -963,3 +963,37 @@ Prep done while the Engram shard downloads (67.58 GB, `--local-dir` on the SSD s
 
 Tail skipping is off by default in this engine (`tail_skip_arg` is documented "opt-in only (0 = OFF by default)") and
 is pinned to 0 in the config anyway.
+
+### 2026-12-08 (later still): Unsloth UD-IQ4_XS serving on 4 cards, 256K, vision, two slots - first attempt
+
+The user copied Unsloth's `Qwen3.8-Flash-Next-UD-IQ4_XS` (4 shards, 93.6 GB: shard 1 metadata, shard 2 trunk 49.6 GB,
+shard 3 the tail layers' experts 15.3 GB, shard 4 the 28.8 GB PLE table) plus the BF16 mmproj to
+`/local/models/strata/`, with no pack. Config `/local/tmp/strata906/cfg/QWEN_IQ4XS.json`, runner
+`/local/tmp/strata906/serve_qwen_iq4xs.sh` (lottery with VRAM-baseline and RAM checks, bench + 2-concurrent check).
+
+- **Pack**: `tools/iq_pack.py --gguf <shard 1> --compat-bf16 --out /local/models/strata/pack-iq4xs` (1.4 GB: dense.bin
+  1.49 GB + index.txt + native_experts.txt + tokenizer). No `--experts-bin`, so the engine reads the experts from the
+  GGUF shards themselves - ~60 GB of disk the Engram download needed. `STRATA_GGUF_PY=/local/git/deps/llama.cpp-3cf0325/gguf-py`
+  is required or iq_pack stops. `--compat-bf16` is not optional here: Unsloth stores the hyper-connection projections as
+  Q8_0 and the engine requires BF16 (the tool refuses the pack without it; `STRATA_HC_Q8=1` is single-GPU only in this
+  tree). 460 tensors converted, 264 exact, 196 rounded, max |err| 0.0286.
+- **Start**: attempt 1 loaded cleanly (0 GPU resets). All 24,576 expert pairs resident, 6,144 per card:
+  CUDA0 12.87 GiB, CUDA1 14.26 GiB, CUDA2 15.32 GiB, CUDA3 13.79 GiB. `--batch 2` takes 1.93 GiB on CUDA0 for the two
+  slot sessions. Vision came up on the GPU (`strata-vision: model files loaded in 3.3 s; warmed up at 1024 image tokens
+  in 1.7 s`) and reads a generated "4217" card correctly in 7.6 s end to end. Health: `max_context 262144`, `images
+  true`, `api_key true`. Memory guard at start: limit 15.5 GiB, MemAvailable 8.2 GiB.
+- **Quality knobs**: `STRATA_ROUTE_TAIL_SKIP=0` in the config's env (QUANTS.md: the default 7 costs the 4-bit files the
+  most KL, UD-Q4_K_XL 0.056 -> 0.086), `presence_penalty 0` (the upstream penalty gate otherwise declines the pipeline).
+
+Measured (greedy, thinking off, client-side):
+
+| request | TTFT | prefill | decode |
+| --- | --- | --- | --- |
+| 4K, 2,972 tok (cold, first request) | 18.62 s | 159.7 tok/s | 34.6 tok/s |
+| 32K, 23,675 tok | 51.13 s | 463.0 tok/s | 48.8 tok/s |
+| two concurrent 4K requests | 33.0 s / 16.5 s | 91.9 / 183.5 tok/s | 23.4 / 9.6 tok/s (aggregate 33.0) |
+
+The two-slot shape costs what the earlier measurement said it would: `--batch 2` turns the layer-split pipeline off, so
+the 32K prefill is 463 tok/s against the single-slot `--pipeline-windows 2` config's 1,242, and the aggregate decode of
+two requests (33.0) is below one request's 48.8. Two slots buy concurrency, not throughput. The model itself is also
+heavier per token than the ISTA IQ3_S it replaces (IQ4_NL down + IQ3_XXS gate/up blobs, 14.3 vs 11.3 GiB a card).
