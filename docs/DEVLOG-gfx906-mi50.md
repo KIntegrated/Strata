@@ -997,3 +997,48 @@ The two-slot shape costs what the earlier measurement said it would: `--batch 2`
 the 32K prefill is 463 tok/s against the single-slot `--pipeline-windows 2` config's 1,242, and the aggregate decode of
 two requests (33.0) is below one request's 48.8. Two slots buy concurrency, not throughput. The model itself is also
 heavier per token than the ISTA IQ3_S it replaces (IQ4_NL down + IQ3_XXS gate/up blobs, 14.3 vs 11.3 GiB a card).
+
+### 2026-12-08 (night): Hy4-Flash SQ-96 runs on 4x MI50 - and its answers are wrong
+
+After the Engram shard finished downloading (67,584,905,216 B, sha256 `ab0cf9b3...` matching the published
+`SHA256SUMS.txt`; SQ-96 `3b1c5755...` and Vision `ef09bcef...` verified too), the Qwen server was stopped and Hy4
+started on `/local/tmp/strata906/serve_hy4.sh`. **Attempt 1 loaded cleanly** (0 GPU resets), `[load] total 371.6 s`:
+
+```
+[plan] ctx 262144 (init 262144, kv=q8) chunk 2048: buffers ~1.21 GB, KV+idx 3.88 GB, dfly 0.28 GB,
+       floor 2.15 GB, trunk 6.20 GB (embed in RAM) on 34.3/34.3 GB -> host mask 0; reserve 9.31 GiB
+[runner] multi-GPU expert-parallel active across 4 GPUs (p2p=3/3, bounce=0)
+[engram] auto cache 128 MiB (RAM 15 GiB) -> 1157049 LRU rows
+[runner] kv cache 2.11 GB (Q8, init 262144 / ctx 262144, chunk 2048), device free 9.5 GiB
+[vision] shard loaded to the GPU: 0.93 GB in 2.32 s (fdot2) -> 1 picture(s), 128 image rows, encoded in 0.06 s
+```
+
+`/health`: `model hy4-flash-sq-96`, `family hy4`, `max_context 262144`, `images true`, `api_key true`; the API key is
+enforced (401 without it, 200 with), served on `0.0.0.0:8090` (LAN 192.168.33.24). Client-side, thinking on:
+
+| request | TTFT | prefill | decode |
+| --- | --- | --- | --- |
+| 4K, 2,957 tok | 10.22 s | 289.4 tok/s | 24.8 tok/s |
+| 32K, 23,253 tok | 94.90 s | 245.0 tok/s | 25.2 tok/s |
+
+The built-in DFly2 drafter runs (`[spec] K=7 adaptive tree=1 early=0.04`) but its acceptance is ~0: `accepted drafts
+per step 0.118`, histogram `102 46 11 8 3 2 4 0 0`, backoff to plain mode on 1130 of 1157 iterations.
+
+**The answers do not follow the prompt.** "The capital of France is" -> a Chinese listing of a manufacturing-systems
+textbook's chapters, ISBN/publisher rows and authors; "What is 17 times 23?" -> the same kind of book metadata; the
+"4217" test image -> `分析及 0x 0x14 0x14 ...` hex junk. Every reply was consumed by reasoning tokens (empty
+`content`, 200 `reasoning_content` tokens). The prompt side is *not* the problem: the tokenizer generated from the
+container round-trips ("The capital of France is" -> 5 ids -> the same text), the chat template renders the model's
+own markers (`<|hy_start:opensource|>system<|hy_middle:...|>...<think:opensource>`), and all three files are
+byte-verified. The container parses (`--info`), the trunk loads, all experts place in VRAM, vision encodes.
+
+Prime suspects, in order: (1) the gfx906 numeric path of the hy4 kernels - the engine is written for gfx11/CUDA, has
+no WMMA here (`HY4_DEV_WMMA=0`, `HY4_HAVE_SDOT4=1` in `hy4_gpu.h`), and upstream never validated this engine on
+wave64; (2) the Engram read/index path - the outputs look like the memory table's own rows, and `[engram]` sizing
+shows the 67.6 GB table is read on demand with only a 1.16 M-row LRU; (3) the Q8 KV path on this architecture. The
+incoherent drafter agreement (0.118) is independent evidence that the trunk's own activations are wrong, not just the
+Engram.
+
+Next diagnostic steps, cheapest first: `--no-engram` (the engine's own "explicit diagnostic ablation") with a plain
+prompt; `--kv fp16`; `--draft off`; and the repo's `engram_hash_vs_reference.py` (Python reference for the Engram
+hash) against the engine's own index. Each start costs ~6 minutes of load.
