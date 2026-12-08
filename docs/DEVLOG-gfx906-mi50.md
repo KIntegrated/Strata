@@ -920,3 +920,46 @@ SQ-96 that way - it is a bet, not a documented fit.
 Quality of the packs (mean KL against the original, reasoning / tool-calling): SQ-128 0.088 / 0.180, SQ-96
 **0.136 / 0.237**, SQ-64 0.232 / 0.518. Published speed for a comparable card (Radeon AI PRO R9700 / RX 9070 XT,
 4K context, DFly2 on, Strata 0.2.18): 62 tok/s, 1,122 tok/s prompt.
+
+### 2026-12-08 (later): the fit rule says SQ-96 fits this box in VRAM, and the prep is done
+
+Upstream's own sizing rule for Hy4-Flash is in `terminal/strata_control/hy4_fit.py` (setup, `strata launch`, the app and
+the serve start line all use it):
+
+```
+gpu_room = max(0, vram - dense - non_expert(ctx))          the trunk (and the 0.44 GB DFly2 drafter) sit in VRAM
+ram_room = max(0, ram - OS_RESERVE 5.10 - engram_hot 0.90 - vision 0.934)
+in VRAM  = min(bodies, gpu_room);  in RAM = min(bodies - in VRAM, ram_room);  the rest streams from the SSD
+non_expert(ctx) = 2.00 GB + max(0, ctx - 20480) x 34.7e-6 GB/token
+```
+
+Evaluated for this box (128 GiB VRAM across 4 cards, 15 GiB RAM, 262144 context, vision on):
+
+```
+SQ-96 vram=128 ram=15 ctx=262144 vision=True -> {"vram_gb": 82.93, "ram_gb": 0.0, "ssd_gb": 0.0}
+flags: tier "in_memory", no --ssd-experts / --vram-experts-gb / --ram-experts-gb needed
+recommend(128, 15, ctx=262144, vision=True) -> SQ-128, mode ram_vram_zero_ssd
+```
+
+So the whole of SQ-96's expert bodies (82.93 GB) belong in VRAM, nothing in RAM and nothing read per token from the
+SSD; the same rule even offers SQ-128. That confirms the assumption that system RAM is not the sizing axis here - but
+the *floor* still uses RAM (OS 5.1 + Engram hot cache 0.9 + vision 0.93 + pinned buffers), which against 15 GiB is
+tight: the Qwen3.8 server on this box was **OOM-killed at 14:57** after serving the morning's benchmarks (systemd:
+"A process of this unit has been killed by the OOM killer", 15 GiB box, `MemAvailable` ~9 GiB). Anything Hy4 starts
+must own the box.
+
+Prep done while the Engram shard downloads (67.58 GB, `--local-dir` on the SSD so it never touches the NFS cache;
+`~/.strata-cache` is on NFS and the table is streamed at runtime):
+
+- `strata-hy4` for gfx906: `/local/git/strata-029/build-hy4/strata-hy4`
+- tokenizer exported from the container: `strata-hy4 --export-tokenizer Hy4-Flash-SQ-96.strata /biglocal/strata/hy4-tokenizer`
+  (9.36 MB `tokenizer.hf.json` + `chat_template.jinja`)
+- config `/local/tmp/strata906/cfg/HY4_96.json`: `--native SQ-96.strata --engram Engram-Q8.strata --vision
+  Vision.strata --gpus 0,1,2,3 --max-context 262144 --kv q8 --draft dfly2 --tail-skip 0`, `host 0.0.0.0`, the key from
+  `~/.strata-api-key`, `env` with `HSA_OVERRIDE_GFX_VERSION=9.0.6` and `STRATA_HY4_TAIL_SKIP=0`
+- runner `/local/tmp/strata906/serve_hy4.sh` (retry lottery: VRAM-baseline and RAM checks before each attempt, 30 min
+  health wait, 4K/32K bench on the first start that holds, leaves the server up)
+- Python side of the new tree: `/local/git/strata-029/.venv` (the 0.2.7 `.venv` cannot drive `serve/server.py` here)
+
+Tail skipping is off by default in this engine (`tail_skip_arg` is documented "opt-in only (0 = OFF by default)") and
+is pinned to 0 in the config anyway.
