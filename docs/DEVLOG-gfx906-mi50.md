@@ -877,3 +877,46 @@ window) and an inflated **954 tok/s prefill** (TTFT to the first content chunk, 
 
 The server is left running (unit `strata-local-serve`, `127.0.0.1:8090`, no API key - this is the perf config, not the
 256K/vision/a-key serving one).
+
+## 2026-12-08: the trees here are ~22 releases behind, and Hy4-Flash is a different engine
+
+`/biglocal/strata/models/` gained `Hy4-Flash-SQ-96.strata` (89.58 GB) and `Hy4-Flash-Vision.strata` (0.93 GB) - Tencent
+**Hy4-Flash** (220B total, 12B active, 42 layers, 512 experts, up to 1M context) in Strata's native `.strata` v1
+container format. Neither the model family nor the container format exists in any tree here:
+
+| tree | version | has `hy4`? | reads `.strata`? |
+| --- | --- | --- | --- |
+| `/local/git/strata-5361` (PR #5361) | 0.2.7 + 21 commits | no | no |
+| `/local/git/strata-main` | 0.1.75.2-era `main` | no | no |
+| `/local/git/strata-029` (new worktree) | **0.2.29** (`3f72fa282`) | yes | yes |
+
+Upstream is `v0.2.29` (2026-12-08). Hy4-Flash runs on its own engine, `strata-hy4` (`-DSTRATA_BUILD_HY4=ON`,
+`engine/src/hy4flash/run/`), *not* the `strata` engine: `--native <file>.strata --engram <Engram-Q8>.strata
+--vision <Vision>.strata --gpus 0,1,... --max-context N --chunk N --draft dfly2 --kv q8 --serve`. The CUDA GGUF Hy4
+engine (`STRATA_BUILD_HY4_FLASH`) is gated to `STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT
+STRATA_HIP_GFX906`, so on this box only the native `.strata` engine is even buildable.
+
+**Built `strata-hy4` for gfx906** (first try, 6 minutes, `/local/git/strata-029/build-hy4/strata-hy4`, 9.4 MB):
+
+- Upstream's HIP backend gate (`engine/cmake/hip_backend.cmake`) accepts wave32 RDNA2/3/4 only and aborts on
+  `CMAKE_HIP_ARCHITECTURES=gfx906`. Added gfx906 to its `_strata_hip_unvalidated` list (one line) and configured
+  `-DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_HY4=ON -DCMAKE_HIP_ARCHITECTURES=gfx906`. The warning is expected:
+  "Strata HIP: gfx906 builds, but it is not validated on a real card yet".
+- The engine's own sources have a real `__gfx906__` branch: `engine/src/hy4flash/run/hy4_gpu.h` sets
+  `HY4_HAVE_SDOT4=1` (`__builtin_amdgcn_sdot4`) and `HY4_DEV_WMMA=0` for gfx906, so the non-matrix-core paths apply.
+- `strata-hy4 --info` on our files works:
+  `arch=hy4flash layers=42 hidden=3072 vocab=120832 experts=512 eos=120025 drafter=dfly2 images=1 image_pad=120120
+  image_max_pixels=4194304`, and the Vision shard is accepted (`images=1`).
+
+**Two blockers before it can serve.** (1) The shared lookup file is missing: `Hy4-Flash-Engram-Q8.strata`
+(67.58 GB, sha256 `ab0cf9b3...`, "needed by every pack" for text); it is in the same HF repo
+(`strata-engine/Hy4-Flash-Strata`). `/biglocal` has 32 GB free, so ~68 GB has to be freed first (the local IQ3_S copy
+is 78 GB and also exists on NFS). (2) The pack is sized by **host RAM**, not VRAM - the repo's table is "the number in
+the name is your RAM": SQ-64 = 64 GiB RAM, SQ-96 = 96 GiB (85.1 GiB in use), SQ-128 = 128 GiB. This box has **15 GiB
+RAM** and 128 GB of VRAM. The engine has a GPU+SSD-only mode for exactly that shape (`--ssd-experts`: 0 GiB host arena,
+bounded O_DIRECT cold store, plus `--vram-experts-gb` / `--ram-experts-gb`), but no published configuration runs
+SQ-96 that way - it is a bet, not a documented fit.
+
+Quality of the packs (mean KL against the original, reasoning / tool-calling): SQ-128 0.088 / 0.180, SQ-96
+**0.136 / 0.237**, SQ-64 0.232 / 0.518. Published speed for a comparable card (Radeon AI PRO R9700 / RX 9070 XT,
+4K context, DFly2 on, Strata 0.2.18): 62 tok/s, 1,122 tok/s prompt.
