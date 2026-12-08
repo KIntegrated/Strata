@@ -1101,3 +1101,18 @@ The fallback kernels are slower than the (no-op) WMMA ones, as they must be, and
 column. For upstream this is a small, well-shaped report: the HIP lane of `strata-hy4` never considered gfx906 (or
 gfx908/gfx90a) on either the compile-time list or the runtime arch check, and a no-op `wmma_f16` turned that into
 silently wrong output rather than a startup refusal.
+
+### 2026-12-08 (night): the Engram cache is not the lever on this box
+
+With the trunk fixed, `--engram-cache-mib 2048` was tried against the auto value (128 MiB on a 15 GiB box):
+
+| arm | Engram cache | 4K prefill / decode | 32K prefill / decode | RAM free |
+| --- | --- | --- | --- | --- |
+| auto | 128 MiB, 1,157,049 rows | 170.3 / 37.0 | 154.6 / 34.4 | 9.2 GiB |
+| `--engram-cache-mib 2048` | 2048 MiB, 18,512,790 rows (16x) | 173.7 / 36.8 | 154.6 / 34.9 | 6.6 GiB |
+
+A 16x larger cache changes nothing measurable (all four figures within noise), so the Engram lookups are not on the
+critical path at these context lengths and the 2 GiB of RAM is better left free. The auto value stands.
+
+The fixed engine's own numbers for the record: DFly2 `2.73-2.74 tokens/iteration` (584 tokens in 214 iterations, 148
+speculative + 66 plain) against the broken build's 1.01.
