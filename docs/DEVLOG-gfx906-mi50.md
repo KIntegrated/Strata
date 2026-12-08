@@ -835,3 +835,45 @@ Next lever, untested: **shrink the fill** rather than retry the same volume. `--
 4-card split leaves ~35% / ~20% less to copy per stage while still holding most of the 24,576-pair profile across the
 four cards. Unit `strata-shrink` (`/local/tmp/strata906/serve_shrink.sh`) tries 6x R8, then 4x R4, then the full and
 2-card arms, and benchmarks 4K/32K on the first start that holds.
+
+### 2026-12-07 (night, after the power cycle): the 4-card split is up - first attempt
+
+Power cycle (fresh boot, 0 resets, all four cards at the 10.8 MB baseline), then unit `strata-shrink` with
+`MAIN_PERF_R8.json`: 4 cards, split `12,24,36`, reserve 8192, 32K ctx, `--pipeline-windows 2 --trim-stage-weights`,
+`--spec 4`, `--prefill auto:16384 --prefill-pipe 350`.
+
+**Attempt 1 loaded cleanly.** Each stage took its quarter of the 24,576-pair arena and verified slot 0:
+
+```
+CUDA0  expert cache auto: 30.64 GiB free, 8192 MiB reserved -> 6144 slots (10.82 GiB)
+CUDA1  runs layers 12-23, 6144 slots (11.33 GiB), 6144 of its 6144 profiled pairs; slot 0 verified
+CUDA2  runs layers 24-35, 6144 slots (12.21 GiB), 6144 of its 6144 profiled pairs; slot 0 verified
+CUDA3  runs layers 36-47, 6144 slots (12.49 GiB), 6144 of its 6144 profiled pairs; slot 0 verified
+```
+
+Server healthy 9m54s after launch (14:41:03 -> 14:50:57), 0 GPU resets. Client-side measurements (warm, greedy,
+thinking off, `bench_stream.py`):
+
+| prompt | TTFT | prefill | decode |
+| --- | --- | --- | --- |
+| 2,972 tok (4K) | 4.51 s | **659 tok/s** | **64.7 tok/s** |
+| 23,675 tok (32K) | 19.05 s | **1,242 tok/s** | **60.3 tok/s** |
+| 23,675 tok again | 0.14 s (prefix-cache hit) | - | 62.4 tok/s |
+
+Against the one-card `BEST.json` records (437 / 64.5 @4K, 789 / 63.2 @32K) the split buys **+51% / +58% prefill**
+and leaves decode where it was - the layer split parallelises the prompt path, the decode path stays one window deep
+through four stages.
+
+**Correction to the note above: the reserve does not shrink the fill.** At `--vram-reserve-mib 8192` the auto cache
+is still **6,144 slots (11.3 GiB) per card** - the arena is 24,576 pairs and each card gets its quarter, so the extra
+reserve only shows up as free VRAM afterwards ("30.64 GiB free, 8192 MiB reserved -> 6144 slots"). Shrinking the copy
+volume needs an explicit `--expert-cache N` (or fewer profiled pairs), not a bigger reserve.
+
+**Harness fix.** Reasoning deltas arrive in `reasoning_content`, so counting only `content` measured the decode window
+from the first *content* chunk: the first pass reported a bogus **425 tok/s decode** (usage token count over a 0.6 s
+window) and an inflated **954 tok/s prefill** (TTFT to the first content chunk, not the first token).
+`bench_stream.py` now counts both fields and defaults to `--think off`
+(`chat_template_kwargs.enable_thinking=false`, the fastest of the four verified per-request thinking disables).
+
+The server is left running (unit `strata-local-serve`, `127.0.0.1:8090`, no API key - this is the perf config, not the
+256K/vision/a-key serving one).
