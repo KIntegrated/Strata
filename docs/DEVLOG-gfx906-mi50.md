@@ -804,3 +804,34 @@ monitoring loop tries the 4-card, 4-card+`GPU_MAX_HW_QUEUES=1`, 2-card and 2-car
 that holds it benchmarks 4K and 32K prompts client-side (`bench_stream.py`: TTFT, prefill tok/s, decode tok/s) and
 leaves the server running.
 
+
+### 2026-12-07 (night): the wedge scales with the fill volume, and a wedged start leaks VRAM
+
+Two new observations, both from single-card runs. The cards alone had only ever been probed with a 4,096-slot cache
+(7.4 GiB), which never wedged; this probe gave one card the **full** automatic cache (13,457 slots, 25.54 GiB,
+--vram-reserve-mib 1024) - 2.3x a split stage.
+
+| run | cache | fill | result |
+| --- | --- | --- | --- |
+| card 1 alone | 13,457 slots | 25.54 GiB | pass (256 s, 107 MB/s) |
+| card 1 alone, again | 13,457 slots | 25.54 GiB | pass (261 s, 105 MB/s) |
+| card 0 alone | 13,457 slots | 25.54 GiB | **wedge at pair 9,505** (`0000:03:00.0`, reset #30) |
+
+The card that wedges most in the split (`0000:06:00.0`, 18 of that boot's 29 resets, and the `CUDA1` failure in most
+attempts) fills the same 25.5 GiB twice, cleanly; the card that never wedged in the split (`03:00.0`) wedges on it. So
+it is not a bad card and not the second slot/position. What is left is a per-start probability that grows with how much
+is copied: a 7.4 GiB single-card fill never wedged, a 11.4 GiB split stage wedges most of the time, a 25.5 GiB
+single-card fill sits in between (2 of 3). That also reframes the earlier "power cycle does not help" result - a fresh
+driver had more to lose than to gain.
+
+**A wedged start leaks VRAM (operational, and it cost a run).** The wedged card-0 run left **30.9 GiB charged to
+GPU0** with no process holding `/dev/kfd` and no zombie in the process table. The next engine start (the first
+`strata-shrink` attempt) then sat at **0% CPU, ~170 MB RSS, still `engine started` after 6 minutes** - it never got
+past its first allocation - and `sudo rocm-smi --gpureset -d 0` aborted (`Command aborted`). Only a power cycle cleared
+it (all four cards back to the 10.8 MB / 19.1 MB baseline, 0 resets this boot). So a wedge costs a **reboot**, not just
+a retry: a supervisor must check VRAM is at baseline before it launches into the next attempt.
+
+Next lever, untested: **shrink the fill** rather than retry the same volume. `--vram-reserve-mib 8192` / `4096` on the
+4-card split leaves ~35% / ~20% less to copy per stage while still holding most of the 24,576-pair profile across the
+four cards. Unit `strata-shrink` (`/local/tmp/strata906/serve_shrink.sh`) tries 6x R8, then 4x R4, then the full and
+2-card arms, and benchmarks 4K/32K on the first start that holds.
