@@ -1042,3 +1042,62 @@ Engram.
 Next diagnostic steps, cheapest first: `--no-engram` (the engine's own "explicit diagnostic ablation") with a plain
 prompt; `--kv fp16`; `--draft off`; and the repo's `engram_hash_vs_reference.py` (Python reference for the Engram
 hash) against the engine's own index. Each start costs ~6 minutes of load.
+
+### 2026-12-08 (night): found it - on gfx906 the Hy4 trunk's matrix multiplies were no-ops
+
+The autonomous investigation into "the answers do not follow the prompt" ended in one root cause in
+`engine/src/hy4flash/run/hy4_gpu.h`, the engine's device-capability header:
+
+```cpp
+// HY4_MMA: matrix-core kernels (prefill GEMM, grouped expert GEMM, flash attention). 1 = built, 0 = the simple kernels
+// RDNA2 (gfx103x) has no WMMA instructions; guard WMMA cleanly and route to custom Wave32 sdot4/fdot2 kernels.
+#if defined(__gfx1030__) || ... || defined(__gfx1036__)      // <- gfx906 is NOT in this list
+#undef HY4_MMA / #define HY4_MMA 0 / #define HY4_RDNA2 1
+#endif
+...
+__device__ __forceinline__ fv8 wmma_f16(hv_t a, hv_t b, fv8 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && !HY4_DEV_WMMA
+    (void)a; (void)b;
+    return c;                                  // <- a no-op multiply
+#else
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+}
+inline bool hy4_is_rdna2() {                   // the host's dispatch to the non-WMMA kernels
+#if HY4_RDNA2
+    return true;
+#else
+    ... cached = (std::strncmp(dp.gcnArchName, "gfx10", 5) == 0) ? 1 : 0;   // <- "gfx10*" only
+#endif
+}
+```
+
+gfx906 has no WMMA, so `HY4_DEV_WMMA` is 0 there and `wmma_f16()` compiles to "return the accumulator unchanged" - the
+comment next to it says that case is *"unreachable on RDNA2 (host dispatches to k_attend_rdna2 / k_head_gemm_rdna2)"*.
+But gfx906 is not in the RDNA2 list and `hy4_is_rdna2()` only matches `gfx10*` at runtime, so on this box the **WMMA
+kernels ran with a no-op matrix multiply**: every trunk GEMM, attention tile and grouped MoE GEMM returned its
+accumulator, the model loaded, answered fluently, and followed nothing. That also explains the "good" numbers of the
+broken build (289 tok/s prefill at 4K) - they came from skipping the math - and the DFly2 acceptance of 0.118
+drafts/step (1.01 tokens/iteration): the drafter was the only part doing real arithmetic.
+
+The `--no-engram` arm confirmed the Engram was not the cause (garbage without it too, just different garbage).
+
+**Fix (2 hunks, both in `hy4_gpu.h`):** add `__gfx906__`/`__gfx908__`/`__gfx90a__` to the no-WMMA arch list (they
+have no WMMA either; gfx908/90a have MFMA, which this engine does not use), and extend the runtime `gcnArchName`
+check to `gfx9`. Rebuilt `strata-hy4` (9,449,088 -> 7,861,648 bytes, the WMMA kernels are gone) and restarted.
+
+**After the fix** (same 4x MI50 box, SQ-96, 262144 context, `--kv q8`, DFly2, thinking on):
+
+| probe | broken build | fixed build |
+| --- | --- | --- |
+| "What is 17 times 23?" | Chinese book metadata | `391`, with the working ("17*20 = 340, 17*3 = 51") |
+| first three primes | hex/zero spam | `2, 3, 5` |
+| the "4217" image | `0x14 0x14 ...` | **`4217`** (4.8 s) |
+| DFly2 | 1.01 tokens/iteration, histogram 102/46/11/... | **2.65-2.73 tokens/iteration** |
+| 4K, 2,957 tok | 289.4 tok/s prefill / 24.8 decode | **170.3 / 37.0** |
+| 32K, 23,253 tok | 245.0 / 25.2 | **154.6 / 34.4** |
+
+The fallback kernels are slower than the (no-op) WMMA ones, as they must be, and the real numbers are the right-hand
+column. For upstream this is a small, well-shaped report: the HIP lane of `strata-hy4` never considered gfx906 (or
+gfx908/gfx90a) on either the compile-time list or the runtime arch check, and a no-op `wmma_f16` turned that into
+silently wrong output rather than a startup refusal.
