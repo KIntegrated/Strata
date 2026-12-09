@@ -1192,3 +1192,26 @@ A +ext     9,012 tok    0.9 s   <- restore + 9-token extension
 Restores are free; the resident-reuse path still wins when it applies (it needs no copy at all). With 8 GiB of budget
 at 262144 ctx one set fits; at `--max-context 65536` (0.93 GiB/set) 4-5 sets would. Sanity: health OK, 0 resets,
 4K/32K bench unchanged (173.6/32.3, 174.4/34.0 - the 3.66 GiB set comes out of the KV headroom, not the experts).
+
+### 2026-12-09 (later): 256k kept, two VRAM slots live - three conversations at 0.9 s switches
+
+The user chose to keep 262144 context. Budget raised to 8 GiB (the coordinator had 7.8 GiB free after the slot's own
+plan; 2 x 3.66 GiB sets + margin) and `--conversation-cache-vram-slots 3` (the engine allocates want-1 = 2 parked sets,
+the live sequence being the third). Restart: attempt 1, 0 resets, healthy at ~7 min. `rocm-smi` GPU0 after the start:
+30.2 GiB of 32 GiB used (experts 12.67 + trunk 6.2 + KV headroom + 2 sets).
+
+Round-trip test with three distinct conversations (A 9,003 / B 10,125 / C 7,876 tokens):
+
+```
+A (build)   1.7 s  (A was still in the SSD cache from the previous run)
+B (switch) 64.7 s  (full prefill; A parked to VRAM + SSD)
+C (switch) 50.1 s  (full prefill; B parked)
+A again     0.9 s  (restored 9002 of 9019 parked tokens in 58 ms - VRAM slot)
+B again     0.9 s  (restored 10124 of 10141 in 64 ms - VRAM slot)
+C again     0.9 s  (restored 7875 of 7891 in 53 ms - VRAM slot)
+```
+
+Three-way ping-pong is now free; the SSD tier holds everything older (24 GiB ~ 17 x 32 k conversations, park ~150-300
+ms, restore ~1.4 s for 23.5 k tokens). Capacity: 2 hot conversations in VRAM at 256 k; ~10-11 sets' worth of VRAM is
+free across the four cards if slots are ever routed to the peer pools (each set must sit whole on one card in the
+current D2D port). LRU eviction works (`evicting set N` lines above).
