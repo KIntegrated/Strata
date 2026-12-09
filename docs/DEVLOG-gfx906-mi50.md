@@ -1116,3 +1116,19 @@ critical path at these context lengths and the 2 GiB of RAM is better left free.
 
 The fixed engine's own numbers for the record: DFly2 `2.73-2.74 tokens/iteration` (584 tokens in 214 iterations, 148
 speculative + 66 plain) against the broken build's 1.01.
+
+### 2026-12-09: prefill chunk geometry is not the lever either, and it costs decode
+
+`--chunk 8192` (auto is 2048; the plan's buffers grow 1.21 -> 4.14 GB) against the same fixed engine:
+
+| arm | 4K prefill / decode | 32K prefill / decode |
+| --- | --- | --- |
+| `--chunk auto` (2048) | 173.7 / 36.8 | 154.6 / 34.9 |
+| `--chunk 8192` | 174.2 / 28.3 | 155.3 / 25.6 |
+
+Prefill is unchanged to within noise at either length, and decode is clearly worse (-23% at 4K, -27% at 32K) - the wider
+chunk's buffers and geometry cost the decode path more than the prefill gains. Auto (2048) stands.
+
+Prefill on this engine/card pair is bound by the no-WMMA fallback GEMMs (gfx906 has fdot2/sdot4 but no matrix cores,
+and the HIP lane has no BLAS prefill path), so the chunk size was the last cheap knob for it. Next: the DFly2 window
+(`--spec-k`).
