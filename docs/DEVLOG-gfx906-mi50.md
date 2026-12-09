@@ -1263,3 +1263,8 @@ prefill), every return **0.7-1.1 s** with `[convcache-vram] restored 5076 of 509
 restores from the peer cards are as fast as from the coordinator. The SSD tier now only handles what VRAM evicted
 (restores 51-946 ms). `convcache-vram` parks also happen at end-of-loop now (a conversation is parked when it goes
 idle, not when the next request arrives).
+
+Final state of this feature: `[convcache-vram] 3 parked set(s) of 3.66 GiB each in VRAM over 4 device(s) ... on 0 1 2`,
+restores 0-50 ms across cards, four-way ping-pong at ~1 s turns. Note the resident-reuse path (session_reuse) still
+serves many of these turns in 1.2-1.5 s - the SSD and VRAM tiers are what make the turns ~1 s when the resident
+sequence was replaced. VRAM used: GPU0 26.5 GiB, GPU1-2 26.3, GPU3 22.6 of 32 GiB (0 resets all day).
