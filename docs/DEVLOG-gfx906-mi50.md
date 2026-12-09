@@ -1132,3 +1132,21 @@ chunk's buffers and geometry cost the decode path more than the prefill gains. A
 Prefill on this engine/card pair is bound by the no-WMMA fallback GEMMs (gfx906 has fdot2/sdot4 but no matrix cores,
 and the HIP lane has no BLAS prefill path), so the chunk size was the last cheap knob for it. Next: the DFly2 window
 (`--spec-k`).
+
+### 2026-12-09: the DFly2 window default (K=7 adaptive) is the right pick too
+
+`--spec-k 4` against the default (K=7 adaptive, tree=1, early_cut=0.04) on the fixed engine:
+
+| arm | 4K prefill / decode | 32K prefill / decode | DFly2 |
+| --- | --- | --- | --- |
+| `--spec-k 7` (default, adaptive) | 173.7 / 36.8 | 154.6 / 34.9 | 2.73-2.74 tokens/iteration |
+| `--spec-k 4` | 173.3 / 35.5 (35.8 on a repeat) | 154.6 / 34.6 | 2.23-2.29 tokens/iteration |
+
+The narrower cap accepts fewer tokens per window (as designed) and gives back the whole gain: decode is 3% down at 4K
+and flat at 32K. The default stands. (The 4K repeat - 35.48 then 35.79 - puts this box's own measurement noise at ~1%,
+so the spec arms are resolvable at the few-percent level and nothing here is.)
+
+**Tuning summary for this box (all on the fixed engine):** chunk auto 2048 beats 8192 (prefill unchanged, decode -25%),
+the Engram cache is a wash at 128 MiB or 2048 MiB, and the engine's own spec defaults beat a narrower window. The one
+thing that mattered in this whole investigation is the gfx906 no-WMMA fix. Reverted to the base config after the last
+arm (`/local/tmp/strata906/cfg/HY4_96.json`).
