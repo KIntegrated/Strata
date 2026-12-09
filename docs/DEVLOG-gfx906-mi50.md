@@ -1240,3 +1240,26 @@ A again   0.8 s | B again  0.8 s | C again  1.1 s | D again  0.8 s     <- all fo
 
 0 GPU resets. Park/restore across the P2P fabric is as fast as same-card (the ~60 ms restores of the single-card
 version unchanged). 4-way ping-pong free, SSD tier (24 GiB) behind it, LRU eviction working.
+
+### 2026-12-09 (night): multi-device slots done - three bugs found and fixed on the way
+
+The routing change (sets round-robin over [primary, P2P peers], per-card free-VRAM fit with 512 MiB kept back,
+`hipMemcpyDefault` for park/restore so the driver takes the P2P path) surfaced three ordering/matching bugs in the
+serve loop, all fixed:
+
+1. **Park-before-restore ordering.** The outgoing sequence was parked *before* the incoming one was restored; with N
+   sets and a ping-pong over N+1 conversations the park's LRU eviction always chose exactly the set the request was
+   about to restore. Restore now runs first, and the park is skipped when the request is a restore (its `dirty` flag
+   stays false anyway once `start > 0`).
+2. **The SSD tier was unreachable.** My reorder dropped the `if (pk.ent >= 0) cc.restore(...)` block; a prompt whose
+   VRAM pick missed then ran a full prefill even though its SSD entry existed. Restored.
+3. **`best()` required an exact whole-set prefix.** The parked `toks` include the previous *reply* (tok grows during
+   decode), so a returning conversation's new prompt matched only its first n tokens and the pick always missed.
+   `best()` now takes the longest common prefix >= 256 tokens (restore copies only the first `start` rows anyway -
+   the same rule as the SSD cache's rewind).
+
+End-to-end, three distinct ~5-7 k conversations cycling A/B/C/D (4 conversations, 3 sets): builds at 46 s (full
+prefill), every return **0.7-1.1 s** with `[convcache-vram] restored 5076 of 5092 tokens from set 2 (dev 2)` etc. -
+restores from the peer cards are as fast as from the coordinator. The SSD tier now only handles what VRAM evicted
+(restores 51-946 ms). `convcache-vram` parks also happen at end-of-loop now (a conversation is parked when it goes
+idle, not when the next request arrives).
