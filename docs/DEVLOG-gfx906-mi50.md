@@ -1268,3 +1268,37 @@ Final state of this feature: `[convcache-vram] 3 parked set(s) of 3.66 GiB each 
 restores 0-50 ms across cards, four-way ping-pong at ~1 s turns. Note the resident-reuse path (session_reuse) still
 serves many of these turns in 1.2-1.5 s - the SSD and VRAM tiers are what make the turns ~1 s when the resident
 sequence was replaced. VRAM used: GPU0 26.5 GiB, GPU1-2 26.3, GPU3 22.6 of 32 GiB (0 resets all day).
+
+## 2026-12-09 (night): where Hy4-Flash prefill time goes on gfx906 (prof2 breakdown, and the headroom)
+
+`strata-hy4 --prof2 --gen 1 --tokens <9,522 ids>` on the 4-card box, `--kv q8 --chunk 2048 --draft off`:
+total **60.4 s = 157.6 tok/s** (matches serving). Per 2048-token chunk (GPU event time, prof2):
+
+| section | ms/chunk | share |
+| --- | ---: | ---: |
+| **mla_attend_vup_prefill** (attention) | **6,908** | **63.5%** |
+| lin o_proj | 905 | 8.3% |
+| lin linear_gate (hyper-conn) | 882 | 8.1% |
+| moe_experts (grouped GEMM) | 688 | 6.3% |
+| lin q_b_proj | 292 | 2.7% |
+| everything else (~25 sections) | ~1,190 | ~11% |
+
+**The headline: attention is 63.5% of prefill on this card pair, and it runs on the wrong kernel.** With `--kv q8`
+the dispatch in `mla_attend()` takes `k_attend_simple_q8` (grid = one 256-thread block per (head, token) — 65k–131k
+tiny blocks) *before* the `k_attend_rdna2` fast path is ever reached. That kernel:
+- reads each 656 B key row **once per head** — a 32x (sparse) / 64x (SWA) amplification of KV DRAM traffic:
+  ~288 GB per layer per chunk, ~12 TB per prompt; at the MI50's ~800 GB/s that alone is ~15 s/chunk-set, the same
+  order as the measured 34.5 s of attention across 5 chunks;
+- does the QK dot **scalarly** (`float dg += qs[i] * (float)rq[i]`) instead of `fdot2`/`sdot4`;
+- one block per (head, token) means the 16-head block shape that makes `k_attend_rdna2` efficient is unused.
+
+The fp16 fast path exists and is correct on gfx906 (same `k_attend_rdna2` the RDNA2 lane uses; it needs fp16 KV rows
+and 16-head blocks). Arithmetic check: prefill attention is ~40 TFLOP over 5 chunks; even at fp32 rate that is ~3 s,
+i.e. the measured 34.5 s runs at ~9% of the card. **A gfx906 q8 attention path with (a) head-block reuse of key rows
+or dequantized-in-LDS rows and (b) `sdot4`/`fdot2` inner products is the single biggest prefill lever on this box** —
+plausibly 3-5x on the attention 63% share, i.e. ~150 -> 300-400 tok/s prefill overall.
+
+Second tier, if attention is fixed: the three big dense projections (o_proj + linear_gate + q_b_proj, 19.1%) run
+`linear_h_rdna2` -> `k_rdna2_gemm` (BM up to 64, TM=TN=4, scalar `sdot4_i32` chains, 2 blocks/CU). The mx-llama
+repacked-GEMM work in our int6 branch (vendored, 2x MI50: +31% on a 3.1k prompt) is the same idea: repack the
+native-expert rows for wider int8 loads. MoE grouped GEMM is only 6.3% — the experts are NOT the prefill problem here.
