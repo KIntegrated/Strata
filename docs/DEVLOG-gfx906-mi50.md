@@ -1150,3 +1150,45 @@ so the spec arms are resolvable at the few-percent level and nothing here is.)
 the Engram cache is a wash at 128 MiB or 2048 MiB, and the engine's own spec defaults beat a narrower window. The one
 thing that mattered in this whole investigation is the gfx906 no-WMMA fix. Reverted to the base config after the last
 arm (`/local/tmp/strata906/cfg/HY4_96.json`).
+
+### 2026-12-09: conversation reuse - what was wrong, and a VRAM slot cache for the HIP lane
+
+The user's UI report: "0 of 31,763 prompt tokens reused", 36% since start. Findings:
+
+- **Nothing was broken for extensions.** `--session-reuse 1` (added by `hy4_kind.py`) resumes the resident sequence's
+  longest common prefix: the request log shows 89-98% reuse whenever the next prompt extends the resident one, and 0%
+  on every *jump* to a different conversation. "36% of all prompt tokens" is just the jumps' share.
+- **The conversation cache was off** (metrics: `conversation_cache: -1`, enabled=false): the HIP lane's SSD
+  park/restore needs `--conversation-cache-dir`, which no config passed.
+- **The rewind depth is a geometry cap, not a budget**: `rewind_limit = ring - window - 32` with
+  `ring = round16(512 + chunk)` and the model's 512-token sliding window -> ~2 k tokens at chunk 2048. A prompt that
+  diverges further than that cannot be resumed even with the cache on. (`--ring-slack`, Metal-only, is the knob there.)
+- **The "hold conversations in VRAM" feature the user asked about exists only in the Metal lane**
+  (`--conversation-slots/--conversation-cache-mib`: "switching parks them in the slot and takes the target's (O(1)
+  vector swaps)"). The HIP lane had only the SSD tier.
+
+**What shipped:**
+
+1. SSD cache on: `--conversation-cache-dir /biglocal/strata/hy4-convcache --conversation-cache-gib 24` (≈1.4 KB/token
+   -> ~25 parked 32 k conversations; 47 GB free on the SSD).
+2. **New engine feature: VRAM conversation slots for the HIP lane**
+   (`engine/src/hy4flash/run/hy4_convcache_vram.h`, wired through `--conversation-cache-vram-gib
+   --conversation-cache-vram-slots`). One preallocated KV set beside the live one; switching = device-to-device copies
+   (~ms) instead of a full prefill or an SSD round trip. Ported from the Metal lane's semantics. Two real bugs found
+   while building it: the kcache row size follows `--kv` (656 B q8 vs 1152 B fp16, `mla_cache_bytes`), which both the
+   new VRAM header and the existing SSD cache's `ring_b()`/checkpoint buffer got wrong (the SSD cache had been
+   allocating its host ring buffer 76% too large - harmless but wrong); and the first version's per-sparse-layer index
+   used a compaction index instead of the layer index (instant `HIP error 1`).
+
+**Verified on the box** (1 parked set of 3.66 GiB at 262144 context, `--kv q8`):
+
+```
+A (build)  9,003 tok   57.2 s   (full prefill)
+B (switch) 10,125 tok  64.4 s   (full prefill; A parked to VRAM + SSD)
+A again    9,003 tok    0.9 s   <- restored 9002 of 9019 parked tokens in 58 ms (VRAM slot)
+A +ext     9,012 tok    0.9 s   <- restore + 9-token extension
+```
+
+Restores are free; the resident-reuse path still wins when it applies (it needs no copy at all). With 8 GiB of budget
+at 262144 ctx one set fits; at `--max-context 65536` (0.93 GiB/set) 4-5 sets would. Sanity: health OK, 0 resets,
+4K/32K bench unchanged (173.6/32.3, 174.4/34.0 - the 3.66 GiB set comes out of the KV headroom, not the experts).
