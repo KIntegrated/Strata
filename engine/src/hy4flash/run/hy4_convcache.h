@@ -58,7 +58,8 @@ public:
     int min_tokens = 1024;
     int ck_pos = -1;  // prompt-end ring copy of the resident sequence
 
-    static constexpr size_t ROW_B = (size_t)576 * 2, IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
+    static constexpr size_t IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
+    size_t row_b_ = (size_t)576 * 2;   // set by init(): mla_cache_bytes(1, kv_q8) - must match the Runner's live kcache rows
 
     ConvCache() = default;
     ConvCache(const ConvCache&) = delete;
@@ -86,6 +87,7 @@ public:
         nl_ = r.c.n_layers;
         if (nl_ > 64) return false;
         ring_ = r.ring;
+        row_b_ = mla_cache_bytes(1, r.kv_q8);   // 656 B q8 / 1152 B fp16: the preallocated ckbuf must match the live rows
         window_ = r.c.window;
         swa_mask_ = 0;
         nswa_ = 0;
@@ -203,7 +205,7 @@ public:
         if (ok && h.nring == 2) ok = wr(fd, ckbuf_, ring_set_bytes());
         for (int l = 0; ok && l < nl_; ++l) {
             if (swa(l)) continue;
-            ok = d2f(fd, r.kcache[l], (size_t)fwd * ROW_B) && d2f(fd, r.ivg[l], (size_t)fwd * IVG_B) && d2f(fd, r.pooled[l], (size_t)(fwd / 4 + 1) * POOL_B);
+            ok = d2f(fd, r.kcache[l], (size_t)fwd * row_b_) && d2f(fd, r.ivg[l], (size_t)fwd * IVG_B) && d2f(fd, r.pooled[l], (size_t)(fwd / 4 + 1) * POOL_B);
         }
         ok = close_fd(fd) && ok;
         std::error_code ec;
@@ -260,10 +262,10 @@ public:
                 rs += ring_b();
             }
         off += (uint64_t)h.nring * ring_set_bytes();
-        const size_t kvb = (size_t)h.ntok * ROW_B, ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
+        const size_t kvb = (size_t)h.ntok * row_b_, ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
         for (int l = 0; ok && l < nl_; ++l) {
             if (swa(l)) continue;
-            ok = f2d(fd, off, r.kcache[l], (size_t)s * ROW_B) && f2d(fd, off + kvb, r.ivg[l], (size_t)s * IVG_B) &&
+            ok = f2d(fd, off, r.kcache[l], (size_t)s * row_b_) && f2d(fd, off + kvb, r.ivg[l], (size_t)s * IVG_B) &&
                  f2d(fd, off + kvb + ivb, r.pooled[l], (size_t)(s / 4 + 1) * POOL_B);
             off += kvb + ivb + plb;
         }
@@ -295,12 +297,12 @@ private:
         return c;
     }
     bool swa(int l) const { return (swa_mask_ >> l) & 1; }
-    size_t ring_b() const { return (size_t)ring_ * ROW_B; }
+    size_t ring_b() const { return (size_t)ring_ * row_b_; }
     size_t ring_set_bytes() const { return (size_t)nswa_ * ring_b(); }
     uint64_t file_bytes(const CcHeader& h) const {
         int nsp = h.n_layers - popcnt64(h.swa_mask);
         return sizeof(CcHeader) + (uint64_t)h.ntok * 4 + (uint64_t)h.nring * ring_set_bytes() +
-               (uint64_t)nsp * ((uint64_t)h.ntok * (ROW_B + IVG_B) + (uint64_t)(h.ntok / 4 + 1) * POOL_B);
+               (uint64_t)nsp * ((uint64_t)h.ntok * (row_b_ + IVG_B) + (uint64_t)(h.ntok / 4 + 1) * POOL_B);
     }
     uint64_t total() const {
         uint64_t t = 0;

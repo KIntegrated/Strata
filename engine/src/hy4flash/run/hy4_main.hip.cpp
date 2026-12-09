@@ -359,6 +359,8 @@ int main(int argc, char** argv) {
     bool load_only = false, dump = false, save_logits = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false;
     int gen = 0, max_ctx = 0, chunk = 0 /* 0: auto from the card */, index_topk = 2048;
     bool serve = false, session_reuse = false;
+    double cc_vram_gib = 0.0;
+    int cc_vram_slots = 4;
 #ifdef STRATA_HY4_DISTRIBUTED
     bool mpi_experts = false;
 #endif
@@ -453,6 +455,8 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-dir") cc_dir = nxt();
         else if (a == "--conversation-cache-gib") cc_gib = atof(nxt().c_str());
         else if (a == "--conversation-cache-min-tokens") cc_min = atoi(nxt().c_str());
+        else if (a == "--conversation-cache-vram-gib") cc_vram_gib = atof(nxt().c_str());
+        else if (a == "--conversation-cache-vram-slots") cc_vram_slots = atoi(nxt().c_str());
         else if (a == "--vision") vision_path = nxt();           // HY4-VISION: the Vision shard; loaded on the first request that carries a picture
         else if (a == "--image") image_files.push_back(nxt());  // HY4-VISION (offline runs): a picture file per image-pad token of --tokens, in order (the engine expands each pad)
         else if (a == "--image-max-pixels") image_max_pixels = atoll(nxt().c_str());
@@ -598,6 +602,8 @@ int main(int argc, char** argv) {
         so.cc_dir = cc_dir;
         so.cc_gib = cc_gib;
         so.cc_min = cc_min;
+        so.cc_vram_gib = cc_vram_gib;
+        so.cc_vram_slots = cc_vram_slots;
         so.tail_skip = tail_skip_arg;
         so.draft = draft;
         so.dfly_override = dfly_override;

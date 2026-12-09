@@ -37,6 +37,9 @@
 #include "hy4_graph.hip.h"
 #include "hy4_spec.hip.h"
 #include "hy4_convcache.h"
+#include "mla_attn.hip.h"   // mla_cache_bytes: the kcache row size follows --kv
+#include "hy4_convcache_vram.h"
+#include "mla_attn.hip.h"   // mla_cache_bytes: the kcache row size follows --kv (656 B q8 / 1152 B fp16)
 
 namespace hy4 {
 
@@ -50,6 +53,8 @@ struct ServeOpts {
     std::string cc_dir;      // --conversation-cache-dir: SSD conversation cache (hy4_convcache.h); empty = off
     double cc_gib = 40.0;    // --conversation-cache-gib
     int cc_min = 1024;       // --conversation-cache-min-tokens
+    double cc_vram_gib = 0.0;   // --conversation-cache-vram-gib: VRAM conversation slots (hy4_convcache_vram.h); 0 = off
+    int cc_vram_slots = 4;      // --conversation-cache-vram-slots: sets to try for (one is the live sequence)
     int tail_skip = 0;  // opt-in only (0 = OFF by default)
     std::string draft = "auto";  // auto = dfly2 when the file carries the drafter; off; dfly2 (error without it)
     std::string dfly_override;   // optional flat DFLYOVR1 or DFOV0001 binary overriding model.dfly_layers.* in VRAM
@@ -364,10 +369,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     ConvCache cc;
     if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
-    const bool reuse = o.session_reuse || cc.on;
+    ConvCacheVram ccv;
+    if (o.cc_vram_gib > 0.0 && !ccv.init(r, o.cc_vram_gib, o.cc_vram_slots, max_ctx)) fprintf(stderr, "[convcache-vram] off\n");
+    const bool reuse = o.session_reuse || cc.on || ccv.on;
     bool dirty = false;
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
-          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
+          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : (ccv.on ? ccv.parked() : -1));
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -450,7 +457,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (venc.cpu_mode || vt < ((size_t)15 << 30) || vf < ((size_t)4 << 30)) venc.unload();
             r.vis = &vctx;
         }
-        // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), or parked SSD sequence
+        // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), parked SSD sequence, or a VRAM slot
         int start = 0;
         bool from_ck = false;
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
@@ -466,29 +473,45 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 }
             }
         }
+        ConvCacheVram::Pick pv;
+        if (ccv.on && !has_images) pv = ccv.best(q.ids);
         ConvCache::Pick pk;
         if (cc.on && !has_images) {
             pk = cc.best(q.ids);
             if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
+        // Restore BEFORE parking the outgoing sequence: the park's LRU eviction must never evict the set we are about
+        // to restore (with N sets and a ping-pong over N+1 conversations, the target is exactly the LRU one at that
+        // moment - parking first turned every switch back into an SSD restore or a full prefill).
+        if (pv.ent >= 0) {                                // the VRAM slot wins over the SSD tier: no disk round trip
+            int vs = 0;
+            if (ccv.restore(r, pv, vs) && vs > start) {
+                start = vs;
+                from_ck = false;
+                dirty = false;
+            } else {
+                fprintf(stderr, "[convcache-vram] restore failed; falling through\n");
+            }
+        } else if (from_ck) {
+            cc.restore_checkpoint(r);
+        }
+        if (ccv.on && dirty && fwd >= 1024 && (pv.ent < 0 || start <= 0))
+            ccv.park(r, tok, fwd);                       // park the outgoing sequence, but never over the restored set
         if (cc.on && dirty && fwd >= cc.min_tokens && (pk.ent >= 0 || !same_conv)) {
             cc.park(r, tok, fwd);
             dirty = false;
         }
-        if (pk.ent >= 0) {
+        if (pk.ent >= 0) {                                // SSD tier: only when no VRAM slot hit
             std::string cerr;
             if (cc.restore(r, pk, cerr)) {
                 start = pk.start;
                 from_ck = false;
-                dirty = false;
             } else {
                 fprintf(stderr, "[convcache] %s: reading the prompt instead\n", cerr.c_str());
                 start = 0;
                 from_ck = false;
             }
-        } else if (from_ck) {
-            cc.restore_checkpoint(r);
         }
         if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
         tok.assign(q.ids.begin(), q.ids.end());
@@ -605,6 +628,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
     }
     if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
+    if (ccv.on && dirty && fwd >= 1024) ccv.park(r, tok, fwd);   // end-of-loop park: the conversation just served
+    if (ccv.on && dirty && fwd >= 1024) ccv.park(r, tok, fwd);
     HCK(hipDeviceSynchronize());
     return 0;
 }
