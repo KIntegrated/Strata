@@ -1215,3 +1215,28 @@ Three-way ping-pong is now free; the SSD tier holds everything older (24 GiB ~ 1
 ms, restore ~1.4 s for 23.5 k tokens). Capacity: 2 hot conversations in VRAM at 256 k; ~10-11 sets' worth of VRAM is
 free across the four cards if slots are ever routed to the peer pools (each set must sit whole on one card in the
 current D2D port). LRU eviction works (`evicting set N` lines above).
+
+### 2026-12-09 (evening): parked sets now spread over all four cards - 3 hot conversations at 256k
+
+The VRAM slot cache placed every set on the coordinator (the only device whose pool it knew). The set is self-contained
+(one card per set, hipMemcpyDefault for park/restore), so spreading it over the expert peers' free pools
+(GPU1-3 have ~9.8 GiB free each vs GPU0's ~7.8) is a placement change, not a layout change. `init()` now:
+
+- rounds over [primary, peers with P2P, peers without] (`r.g.primary_gpu` / `r.g.peers[].dev` + `can_p2p`),
+- reads each card's free VRAM at start, keeps 512 MiB per card back, and computes how many whole sets fit per card,
+- allocates sets round-robin over the devices and reports the placement: `[convcache-vram] 3 parked set(s) of
+  3.66 GiB each in VRAM over 4 device(s) ... on 0 1 2`.
+
+Config raised to `--conversation-cache-vram-gib 12 --conversation-cache-vram-slots 4` (3 parked sets + live). Result:
+3 hot conversations at 262144 ctx, GPU0 26.5 GiB / GPU1-2 26.3 GiB / GPU3 22.6 GiB used.
+
+Round-trip with four *distinct* conversations (the first test's prompts shared a filler template, so they were mutual
+prefixes and the resident-reuse path kept winning - a good demonstration that `common()` is doing its job):
+
+```
+A build  5,076 tok  35.0 s | B switch  7,323  46.2 | C switch 5,067 31.6 | D switch 6,747 42.5
+A again   0.8 s | B again  0.8 s | C again  1.1 s | D again  0.8 s     <- all four from VRAM slots
+```
+
+0 GPU resets. Park/restore across the P2P fabric is as fast as same-card (the ~60 ms restores of the single-card
+version unchanged). 4-way ping-pong free, SSD tier (24 GiB) behind it, LRU eviction working.
