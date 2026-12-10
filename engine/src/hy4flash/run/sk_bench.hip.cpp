@@ -3,6 +3,7 @@
 #include "skfast.hip.h"
 #ifdef SK_GEMM
 #include "skmoe.hip.h"
+#include "sk_rdna2_pq.h"
 #if HY4_CUDA && HY4_MMA
 #include "sk_int8_cuda.hip.h"
 #endif
@@ -446,6 +447,77 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+#endif
+#ifdef SK_GEMM
+#if !HY4_CUDA
+    if (only == "s4x") {
+        // pre-quantized X / pre-packed W experiments (1-term): how much of the dense-GEMM time is
+        // redundant per-block X quantization and per-block W unpacking?
+        printf("== s4x: pre-quantized X (pq) and pre-packed W (pqw) vs baseline 1-term ==\n");
+        const Case gc[] = {{"o_proj S5 [3072,16384]", FMT_S5, 3072, 16384},
+                           {"gate   S5 [16384,3072]", FMT_S5, 16384, 3072},
+                           {"q_b    S5 [16384,1024]", FMT_S5, 16384, 1024}};
+        for (const Case& c : gc) {
+            const int SB = sk_sb_bytes(c.fmt);
+            hipLaunchKernelGGL(k_fill_sk, dim3((unsigned)((pool / SB + 255) / 256)), dim3(256), 0, 0, d_pool, pool / SB, SB, 777u);
+            const int nt = c.N >> 6, nsb = c.K >> 8;
+            int* d_wpq;
+            float* d_weff;
+            CK(hipMalloc(&d_wpq, (size_t)nt * nsb * 4096 * 4));
+            CK(hipMalloc(&d_weff, (size_t)nt * nsb * 256 * 4));
+            hipLaunchKernelGGL((skd::rdna2::pq::k_prepack_w<FMT_S5>), dim3(nt, nsb), dim3(256), 0, 0, (const uint8_t*)d_pool, c.N, c.K, d_wpq, d_weff);
+            CK(hipDeviceSynchronize());
+            for (int M : {512, 2048}) {
+                std::vector<__half> hx((size_t)M * c.K);
+                for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half((((i * 2654435761u) >> 8) & 1023) / 512.0f - 1.0f);
+                __half *d_x, *d_xs;
+                uint8_t* d_xq;
+                float *d_ref, *d_y;
+                CK(hipMalloc(&d_x, hx.size() * 2));
+                CK(hipMalloc(&d_xq, (size_t)M * c.K));
+                CK(hipMalloc(&d_xs, (size_t)M * (c.K >> 6) * 2));
+                CK(hipMalloc(&d_ref, (size_t)M * c.N * 4));
+                CK(hipMalloc(&d_y, (size_t)M * c.N * 4));
+                CK(hipMemcpy(d_x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+                const int nthr = M * (c.K >> 6);
+                hipLaunchKernelGGL(skd::rdna2::pq::k_prequant_x64, dim3((nthr + 255) / 256), dim3(256), 0, 0, d_x, M, c.K, d_xq, d_xs);
+                CK(hipDeviceSynchronize());
+                linear_h_ref(0, c.fmt, d_pool, c.N, c.K, d_x, d_ref, M);
+                CK(hipDeviceSynchronize());
+                std::vector<float> yref((size_t)M * c.N), ygot((size_t)M * c.N);
+                CK(hipMemcpy(yref.data(), d_ref, yref.size() * 4, hipMemcpyDeviceToHost));
+                double mx = 0;
+                for (float v : yref) mx = std::max(mx, (double)std::fabs(v));
+                auto bench_one = [&](const char* tag, auto fn) {
+                    fn();
+                    CK(hipDeviceSynchronize());
+                    CK(hipMemcpy(ygot.data(), d_y, ygot.size() * 4, hipMemcpyDeviceToHost));
+                    double me = 0;
+                    for (size_t i = 0; i < yref.size(); ++i) me = std::max(me, (double)std::fabs(yref[i] - ygot[i]));
+                    const int reps = 10;
+                    hipEventRecord(e0);
+                    for (int r = 0; r < reps; ++r) fn();
+                    hipEventRecord(e1);
+                    CK(hipEventSynchronize(e1));
+                    float ms;
+                    hipEventElapsedTime(&ms, e0, e1);
+                    ms /= reps;
+                    printf("  %-26s M=%4d %-10s %8.3f ms %6.2f TF  rel=%.2e\n", c.name, M, tag, ms, 2.0 * M * c.N * c.K / (ms * 1e-3) / 1e12, mx > 0 ? me / mx : me);
+                };
+                bench_one("base1term", [&] { linear_h_rdna2(0, c.fmt, d_pool, c.N, c.K, d_x, d_y, M); });
+                bench_one("pq", [&] {
+                    hipLaunchKernelGGL((skd::rdna2::pq::k_rdna2_gemm_pq<FMT_S5, 64, 4, 4, false>), dim3((c.N + 63) / 64, (M + 63) / 64), dim3(256), 0, 0, (const uint8_t*)d_pool, c.N, c.K, d_xq, d_xs, d_y, M, (const int*)nullptr, (const float*)nullptr);
+                });
+                bench_one("pqw", [&] {
+                    hipLaunchKernelGGL((skd::rdna2::pq::k_rdna2_gemm_pq<FMT_S5, 64, 4, 4, true>), dim3((c.N + 63) / 64, (M + 63) / 64), dim3(256), 0, 0, (const uint8_t*)d_pool, c.N, c.K, d_xq, d_xs, d_y, M, d_wpq, d_weff);
+                });
+                hipFree(d_x); hipFree(d_xq); hipFree(d_xs); hipFree(d_ref); hipFree(d_y);
+            }
+            hipFree(d_wpq); hipFree(d_weff);
+        }
+        return 0;
+    }
+#endif
 #endif
 #ifdef SK_GEMM
     if (only != "moe") {

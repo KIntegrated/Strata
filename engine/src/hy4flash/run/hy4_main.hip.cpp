@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "hy4_graph.hip.h"
+#include "sk_rdna2_pq.h"  // strong definition of the weak linear_h_rdna2_pq hook (gfx906 pre-quantized dense GEMM)
 #include "hy4_spec.hip.h"
 #include "hy4_serve.hip.h"
 #include "strata/core/volta_forever.hpp"

@@ -387,6 +387,14 @@ inline void dispatch_rdna2_gemm(hipStream_t s, int fmt, const uint8_t* W, int N,
 }  // namespace rdna2
 }  // namespace skd
 
+// Optional pre-quantized fast path (sk_rdna2_pq.h): weak host symbol, defined only when a TU
+// includes that header. The pq gate itself (HY4_RDNA2_PQ, sizes, formats) lives in the hook.
+namespace skd {
+namespace rdna2 {
+bool linear_h_rdna2_pq(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) __attribute__((weak));
+}  // namespace rdna2
+}  // namespace skd
+
 inline void linear_h_rdna2(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
     if (fmt == FMT_Q8ROW || (K & 255) != 0) {
         linear_h_ref(s, fmt, W, N, K, X, Y, M);
@@ -394,6 +402,11 @@ inline void linear_h_rdna2(hipStream_t s, int fmt, const void* W, int N, int K, 
     }
 #ifdef HY4_RDNA2_BENCH_MODES
     if (skd::rdna2::rdna2_use_1term()) {
+        // Pre-quantized X + pre-packed W path (gfx906): hoists the per-block X requantization and W
+        // unpacking out of the GEMM. sk_bench at M=2048: o_proj 14.1 -> 18.2 TF, gate 14.4 -> 18.4,
+        // q_b 14.5 -> 18.2 (+30%); output rel_err identical to the 1-term baseline. Requires N, K
+        // divisible by 64 / 256 and enough rows to amortize the prequant pass.
+        if (skd::rdna2::linear_h_rdna2_pq && skd::rdna2::linear_h_rdna2_pq(s, fmt, W, N, K, X, Y, M)) return;
         skd::rdna2::dispatch_rdna2_gemm<false>(s, fmt, (const uint8_t*)W, N, K, X, Y, M);
         return;
     }
