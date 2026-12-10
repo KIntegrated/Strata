@@ -1333,3 +1333,20 @@ this boot, sandwiching these 4 wedges. Stopped after 4 runs (VRAM returned to ba
 time). Practical guidance: on gfx906 prefer sequential-load engines (strata-hy4); the Qwen layer-split
 fill stays a lottery (~0/4 today, 2/~30 on boot -1) and each wedge risks the VRAM-leak state that
 needs a chassis power cycle.
+
+### 2026-12-10: Hy4 item 1 - q8-KV prefill attention on the fast tiled kernel (1.65x)
+
+New `k_attend_rdna2_q8` (branch `gfx906-hy4`, commit `a4134cd6e`): same 16-head/64-key LDS tiling
+as `k_attend_rdna2`, only the load phases change - the 656-byte q8 rows (512 int8 latent in 8
+groups of 64 + one fp16 scale per group, fp16 RoPE halves at byte 528) are dequantized into the
+same fp16 LDS tiles, so QK/softmax/PV math, partial layout and `k_combine` are unchanged.
+Dispatch: HIP-lane `kv_q8` now takes the tiled kernel (was `k_attend_simple_q8`: one block per
+(head, token), key rows re-read per head = 32x/64x DRAM amplification, scalar QK dot).
+`HY4_Q8_ATT_SIMPLE=1` is the rollback knob.
+
+Measured, 4x MI50, 262144 ctx, nonce'd fresh prompts (prefix-cache hits excluded; the old-kernel
+arm verified via /proc/<pid>/environ): prefill 23k 146-153 -> 249-250 tok/s (**1.65x**), ~10k
+155 -> 251; decode unchanged (36.5 tok/s); fp16-KV bound 291.5 (bench prompt) - we are ~14% off
+it, the residual being the in-kernel dequant. Probes 17x23=391, primes 2,3,5. Pitfalls recorded:
+bench_stream's deterministic prompt is a cross-restart cache hit (TTFT 0.4 s "58k tok/s" artifact),
+and serve_hy4.sh env knobs must go inside the engine's `env bash -c` line to reach it.
