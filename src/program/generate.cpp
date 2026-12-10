@@ -1511,7 +1511,17 @@ int main(int argc, char** argv) {
     // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
     // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
     // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
-    if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
+    //
+    // R-wedge (2026-12-10, 4x MI50): the pin-in-place path is also the layer-split load wedge. The startup
+    // profile fill copies ~1.38 MB experts from the mapped pack, i.e. one GPU userptr registration of the
+    // source pages per copy, thousands of them per stage - and the run died with a compute-queue fence timeout
+    // ("qcm fence wait loop timeout expired" -> queue preemption fails -> BACO reset) at a random pair, on a
+    // random stage, 8/8 attempts on a clean boot; with this threshold raised so the copies stage instead of
+    // pin, 3/3 clean AND faster (372 MB/s vs 60-250). Set for every AMD/Linux run; STRATA_PIN_XFER=1 restores
+    // the pin-in-place behavior, and an explicit GPU_PINNED_MIN_XFER_SIZE always wins (overwrite=0).
+    if (!std::getenv("GPU_PINNED_MIN_XFER_SIZE") && !std::getenv("STRATA_PIN_XFER"))
+        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
+    else if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
 #endif
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
