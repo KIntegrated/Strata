@@ -16,6 +16,13 @@
 
 using namespace hy4;
 
+#if defined(SK_GEMM) && !HY4_MMA
+// gfx906/RDNA2 shim: the wmma_s comparisons in the 'multi'/'gemv' sections fall back to the rdna2 kernel.
+inline void linear_h_gemm_s(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
+    linear_h_rdna2(s, fmt, W, N, K, X, Y, M);
+}
+#endif
+
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { printf("HIP error %d (%s) at %s:%d\n", (int)e_, hipGetErrorString(e_), __FILE__, __LINE__); exit(2); } } while (0)
 
 __global__ void k_fill_sk(uint8_t* p, size_t nsb, int sb_bytes, uint32_t seed) {

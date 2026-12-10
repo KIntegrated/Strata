@@ -1069,6 +1069,9 @@ if(STRATA_BUILD_HY4)
     src/hy4flash/run/hy4_engram.cpp src/hy4flash/run/hy4_cpu_experts.cpp src/hy4flash/run/hy4_cpu_k512.cpp ${_strata_hy4_reader})
   strata_utf8_manifest(strata-hy4)
   target_include_directories(strata-hy4 PRIVATE include src/hy4flash/run)
+  # Expose the RDNA2/GFX9 dense-GEMM A/B knobs (HY4_RDNA2_1TERM: plain-int8 X quantization instead
+  # of the hi/lo two-term split; sk_bench on gfx906: o_proj 24.1 -> 14.7 ms, q_b 3.7 -> 2.5 ms).
+  target_compile_definitions(strata-hy4 PRIVATE HY4_RDNA2_BENCH_MODES=1)
   if(STRATA_CPU_X86)
     if(MSVC)
       set_source_files_properties(src/hy4flash/run/hy4_cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
