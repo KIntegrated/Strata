@@ -1369,3 +1369,20 @@ Decode A/B (cached 32k prompt, think on, warmup discarded, 3 reps): K=7 41.6/41.
 accepted/step), K=5 38.6-38.9 (1.94), K=3 33.0-35.2 (1.43). The default stands; no config change.
 Operational note: restarting strata-hy4 while the previous engine still drains VRAM collides the
 unit name and breaks the next launch - health-waits must confirm a fresh pid.
+
+### 2026-12-10: Hy4 item 2b - pre-quantized dense GEMM (pq), prefill 292 -> 307 tok/s
+
+k_rdna2_pq.h (commit `2a26eef82`): X quantized once per call into global i8 [M][K] + per-64 fp16
+scales; W prepacked once per call into the kernel's exact kmaj LDS tile layout ([n_tile][sb][dg][k]
++ fp16 eff). GEMM inner loop = sdot4 + fp32 rescale only. sk_bench M=2048: o_proj 14.1 -> 18.2 TF,
+gate 14.4 -> 18.4, q_b 14.5 -> 18.2 (+30%, 37% of the 49.5-TOPS v_sdot4 peak), rel_err identical to
+the 1-term baseline. Wired via a weak host hook (linear_h_rdna2_pq) so only TUs including
+sk_rdna2_pq.h enable it; gates HY4_RDNA2_PQ (default on), M >= 128, N%64/K%256, 1-term.
+
+Two lessons worth their cost: (1) `#pragma unroll` on the g-loop (4 copies of sync+compute) made
+the pq kernel 7x SLOWER (1.9 TF); nounroll matches the baseline structure and delivers the win.
+(2) Caching the prepacked W was a VRAM trap: packed tiles are 1 B/elem vs ~0.8 for S6, and all
+dense lives on GPU0 -> +5.8 GB = 99.9% of the 32 GB card. Per-call prepack into a grow-only
+scratch costs ~0.3% per chunk, keeps VRAM at baseline, and measured FASTER than the cached
+variant (fresh scratch = better L2). End-to-end: 291-292 -> 306-307 tok/s (+5%); day total
+154.6 -> 307 = 1.99x. Decode unchanged; probes pass.
