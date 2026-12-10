@@ -4645,6 +4645,12 @@ class Service:
 
     def start_telemetry(self):
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
+        # Local (gfx906 box): on this machine the sampler's amdsmi polling runs while the engine fills the
+        # expert caches and the fill then wedges a card (amdgpu GPU reset, Source 4).  STRATA_NO_TELEMETRY=1
+        # keeps the sampler off so the start can be told apart from the engine.
+        import os as _os
+        if _os.environ.get("STRATA_NO_TELEMETRY"):
+            return
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
