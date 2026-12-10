@@ -1362,3 +1362,10 @@ o_proj 24.1 -> 14.7 ms, q_b 3.7 -> 2.5 ms; end-to-end prefill 23k 249-250 -> 291
 1.9x over the morning's 146-153), matching the fp16-KV bound while keeping q8 KV (3.66 GiB).
 rel_err 1.4e-5 -> 3.5e-3 on dense outputs (W8A8 territory, weights are S5); probes and coherent
 generation unchanged; decode within acceptance noise. Rollback: unset the env knob.
+
+### 2026-12-10: Hy4 item 3 - --spec-k re-tuned on the new kernels: default K=7 confirmed
+
+Decode A/B (cached 32k prompt, think on, warmup discarded, 3 reps): K=7 41.6/41.6 (2.02 drafts
+accepted/step), K=5 38.6-38.9 (1.94), K=3 33.0-35.2 (1.43). The default stands; no config change.
+Operational note: restarting strata-hy4 while the previous engine still drains VRAM collides the
+unit name and breaks the next launch - health-waits must confirm a fresh pid.
