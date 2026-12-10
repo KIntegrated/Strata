@@ -1302,3 +1302,11 @@ Second tier, if attention is fixed: the three big dense projections (o_proj + li
 `linear_h_rdna2` -> `k_rdna2_gemm` (BM up to 64, TM=TN=4, scalar `sdot4_i32` chains, 2 blocks/CU). The mx-llama
 repacked-GEMM work in our int6 branch (vendored, 2x MI50: +31% on a 3.1k prompt) is the same idea: repack the
 native-expert rows for wider int8 loads. MoE grouped GEMM is only 6.3% — the experts are NOT the prefill problem here.
+
+### 2026-12-10: the fp16-KV bound confirms the prefill analysis
+
+`--kv fp16` routes prefill attention to `k_attend_rdna2` (the q8 path takes `k_attend_simple_q8`).
+Same box, fresh non-cached fillers: **291.5 tok/s prefill at 32k vs 154.6 with q8 (+89%)**, decode
+unchanged (34.6-38.7 tok/s), +1.48 GiB VRAM at 262144 ctx. Matches the prof2 prediction (attention
+was 63.5% of prefill; a fast kernel roughly halves it). fp16 KV is a viable serving config while the
+q8 fast kernel is written. (A "80,585 tok/s" 4k line in the bench log is a prefix-cache hit artifact.)
