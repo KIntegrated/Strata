@@ -1310,3 +1310,26 @@ Same box, fresh non-cached fillers: **291.5 tok/s prefill at 32k vs 154.6 with q
 unchanged (34.6-38.7 tok/s), +1.48 GiB VRAM at 262144 ctx. Matches the prof2 prediction (attention
 was 63.5% of prefill; a fast kernel roughly halves it). fp16 KV is a viable serving config while the
 q8 fast kernel is written. (A "80,585 tok/s" 4k line in the bench log is a prefix-cache hit artifact.)
+
+### 2026-12-10: E1 - the wedge reproduces on the clean boot; it is the layer-split fill pattern
+
+The decisive experiment from the wedge investigation (`/local/tmp/strata906/wedge-investigation.md`):
+re-ran the boot -1 fill on this clean boot (0 resets, 28 h, 14 clean hy4/Qwen loads). Same config
+(`MAIN_PERF4.json`: `--layer-split 12,24,36`, 24,576 pairs, `--mmap-experts`, local pack; shards on
+NFS this time - they only feed the one-time trunk load, the fill reads the local `experts.bin`):
+
+| run | card | failed at | kernel |
+| --- | --- | --- | --- |
+| 1 | `09:00.0` (CUDA2) | pair 903 | Source 4, recovered |
+| 2 | `06:00.0` (CUDA1) | pair 4,621 | Source 4 |
+| 3 | `0c:00.0` (CUDA3) | pair 275 | Source 4 |
+| 4 | `06:00.0` (CUDA1) | pair 4,923 | Source 4 |
+
+**4/4 wedges on clean state, ~3.5 min to failure, different card each time.** Boot -1's storm was not
+poisoned state or thermals: it is the layer-split expert-cache fill's access pattern (thousands of
+small mmap->device copies into per-stage caches across 4 cards, with hipBLAS warmup threads). The
+interleaved control holds: strata-hy4's sequential per-card loads + P2P serving were 14/14 clean on
+this boot, sandwiching these 4 wedges. Stopped after 4 runs (VRAM returned to baseline; no leak this
+time). Practical guidance: on gfx906 prefer sequential-load engines (strata-hy4); the Qwen layer-split
+fill stays a lottery (~0/4 today, 2/~30 on boot -1) and each wedge risks the VRAM-leak state that
+needs a chassis power cycle.
