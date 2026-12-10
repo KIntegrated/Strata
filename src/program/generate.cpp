@@ -2890,7 +2890,15 @@ int main(int argc, char** argv) {
     // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
     // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
     // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
-    if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
+    // R-wedge (2026-12-10, 4x MI50): the pin-in-place path is also the layer-split load wedge - the profile
+    // fill's ~1.38 MB copies from the mapped pack each register a GPU userptr of the source pages, and the run
+    // died with a qcm compute-queue fence timeout ("qcm fence wait loop timeout expired" -> preemption fails ->
+    // BACO reset) at a random pair/stage, 8/8 attempts on a clean boot. Staging instead of pinning: 5/5 clean
+    // and faster (372 MB/s vs 60-250). Default on for AMD/Linux; STRATA_PIN_XFER=1 restores pin-in-place, and
+    // an explicit GPU_PINNED_MIN_XFER_SIZE always wins (overwrite=0).
+    if (!std::getenv("GPU_PINNED_MIN_XFER_SIZE") && !std::getenv("STRATA_PIN_XFER"))
+        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
+    else if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
 #endif
 #if defined(STRATA_HIP_GFX906) && !defined(_WIN32)
