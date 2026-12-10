@@ -1350,3 +1350,15 @@ arm verified via /proc/<pid>/environ): prefill 23k 146-153 -> 249-250 tok/s (**1
 it, the residual being the in-kernel dequant. Probes 17x23=391, primes 2,3,5. Pitfalls recorded:
 bench_stream's deterministic prompt is a cross-restart cache hit (TTFT 0.4 s "58k tok/s" artifact),
 and serve_hy4.sh env knobs must go inside the engine's `env bash -c` line to reach it.
+
+### 2026-12-10: Hy4 item 2 - dense GEMM 1-term knob, prefill 249 -> 291 tok/s (at the fp16-KV bound)
+
+Peak microbench on gfx906: v_sdot4 is FULL RATE (24.7 TMAC/s, 49.5 TOPS-equiv) - faster than
+v_dot2_f32_f16 (13.1) and v_pk_fma; so int8 sdot4 is the right ALU and the fp16-dequant GEMM idea
+is dead. k_rdna2_gemm runs at ~19% of that peak (LDS/sync/requant-bound). The existing 1-term mode
+(plain per-64 int8 X quantization instead of the hi/lo two-term split) was compiled out of the
+engine; enabled it (HY4_RDNA2_BENCH_MODES=1 + HY4_RDNA2_1TERM=1, commit `c3054ea54`): sk_bench
+o_proj 24.1 -> 14.7 ms, q_b 3.7 -> 2.5 ms; end-to-end prefill 23k 249-250 -> 291-292 tok/s (+17%,
+1.9x over the morning's 146-153), matching the fp16-KV bound while keeping q8 KV (3.66 GiB).
+rel_err 1.4e-5 -> 3.5e-3 on dense outputs (W8A8 territory, weights are S5); probes and coherent
+generation unchanged; decode within acceptance noise. Rollback: unset the env knob.
