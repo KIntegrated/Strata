@@ -1386,3 +1386,20 @@ dense lives on GPU0 -> +5.8 GB = 99.9% of the 32 GB card. Per-call prepack into 
 scratch costs ~0.3% per chunk, keeps VRAM at baseline, and measured FASTER than the cached
 variant (fresh scratch = better L2). End-to-end: 291-292 -> 306-307 tok/s (+5%); day total
 154.6 -> 307 = 1.99x. Decode unchanged; probes pass.
+
+### 2026-12-10 (evening): the layer-split load wedge is root-caused and fixed - ROCclr pin-in-place
+
+The E1 A/B (8 wedges / clean boot) escalated into a bisect: queued copies + sync-every-64 (3/3 wedges)
+and AMD_SERIALIZE_COPY=3 (1/1) ruled out copy cadence and serialization; GPU_PINNED_MIN_XFER_SIZE=
+1000000 (ROCclr stages instead of locking the source pages) went 5/5 clean. Root cause: ROCclr copies
+a pageable source of >=1 MiB by registering the pages as a GPU userptr (pin-in-place, and it keeps
+them) - the profile fill's ~1.38 MB copies from the mapped pack did that thousands of times per stage
+on 15 GiB of RAM with XNACK on (amdgpu.noretry=0), and the GPU died with a compute-queue fence timeout
+("qcm fence wait loop timeout expired" -> queue preemption fails -> BACO reset) at a random pair in a
+random stage. CUDA0's identical fill (primary device, first) never wedged; pinned-source reproducers
+(filltest2, torch) never wedged. Fix: the engine sets GPU_PINNED_MIN_XFER_SIZE=1000000 for AMD/Linux
+at startup (commits 8f1aabc48 in strata-5361, 44c1bb25a here; STRATA_PIN_XFER=1 restores pin-in-place,
+an explicit env wins). 5/5 clean full 4-stage loads at 0 added resets and the fill is FASTER (372 MB/s
+vs 60-250; staging beats page-locking). Ops traps for the record: a stale server bound to 8090 voids a
+fill arm's health checks (verify the port is free and that health takes minutes); pkill patterns from
+a polling shell match the arm's own pkill (the AGENTS lore, again).
