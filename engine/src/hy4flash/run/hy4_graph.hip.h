@@ -1065,6 +1065,8 @@ public:
         uint8_t has_layer[41] = {};  // 1 iff peer holds >= 1 expert for MoE layer ml (skips empty peer transfers under --layer-split!)
         hipStream_t st = nullptr;
         hipEvent_t ev_in = nullptr, ev_out = nullptr;
+        hipStream_t st0 = nullptr;  // on the primary GPU: pushes the peer's inputs (peer-side pulls of GPU 0 memory run at ~0.7 GB/s on PCIe)
+        hipEvent_t ev_cp = nullptr;  // recorded on st0 after the push
         ExpertDev* d_experts = nullptr;
         __half* z_h = nullptr;
         int32_t* idx = nullptr;
@@ -1082,6 +1084,8 @@ public:
         for (auto& pr : peer_runs) {
             HCK(hipSetDevice(g.primary_gpu));
             if (pr.ev_in) { (void)hipEventDestroy(pr.ev_in); pr.ev_in = nullptr; }
+            if (pr.ev_cp) { (void)hipEventDestroy(pr.ev_cp); pr.ev_cp = nullptr; }
+            if (pr.st0) { (void)hipStreamDestroy(pr.st0); pr.st0 = nullptr; }
             if (pr.d_zpeer0) { (void)hipFree(pr.d_zpeer0); pr.d_zpeer0 = nullptr; }
             if (pr.h_z) { (void)hipHostFree(pr.h_z); pr.h_z = nullptr; }
             if (pr.h_idx) { (void)hipHostFree(pr.h_idx); pr.h_idx = nullptr; }
@@ -1125,9 +1129,29 @@ public:
 #endif
         if (peer_runs.empty()) return;
         const size_t nz = (size_t)T * 1536;
+        // Large batches (prefill): GPU 0 pushes each peer's inputs from a side stream. A copy on the peer's stream reads GPU 0's
+        // memory across PCIe: 12.6 MB (T = 4096) took 17.5 ms that way and the three peers' pulls serialized (peers started their
+        // experts 15 / 42 / 42 ms late); pushed from GPU 0 it takes 2.4 ms. Small batches keep the single-hop pull (lower latency).
+        static const int push_min = getenv("HY4_PEER_PUSH_MIN") ? atoi(getenv("HY4_PEER_PUSH_MIN")) : 64;
+        const bool push = push_min > 0 && T >= push_min;
         for (size_t p = 0; p < peer_runs.size(); ++p) {
             PeerRun& pr = peer_runs[p];
             if (!pr.has_layer[il - 1]) continue;
+            if (pr.can_p2p && push && pr.st0) {
+                HCK(hipEventRecord(pr.ev_in, st));
+                HCK(hipStreamWaitEvent(pr.st0, pr.ev_in, 0));
+                HCK(hipMemcpyPeerAsync(pr.z_h, pr.dev, z_h, g.primary_gpu, nz * 2, pr.st0));
+                HCK(hipMemcpyPeerAsync(pr.idx, pr.dev, moe_idx, g.primary_gpu, (size_t)T * 16 * 4, pr.st0));
+                HCK(hipMemcpyPeerAsync(pr.w, pr.dev, moe_w, g.primary_gpu, (size_t)T * 16 * 4, pr.st0));
+                HCK(hipEventRecord(pr.ev_cp, pr.st0));
+                HCK(hipSetDevice(pr.dev));
+                HCK(hipStreamWaitEvent(pr.st, pr.ev_cp, 0));
+                moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h, pr.idx, pr.w, pr.zout, T, pr.moe_ws);
+                HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout, pr.dev, nz * 4, pr.st));  // a push from the peer
+                HCK(hipEventRecord(pr.ev_out, pr.st));
+                HCK(hipSetDevice(g.primary_gpu));
+                continue;
+            }
             if (!pr.can_p2p) {
                 HCK(hipMemcpyAsync(pr.h_z, z_h, nz * 2, hipMemcpyDeviceToHost, st));
                 HCK(hipMemcpyAsync(pr.h_idx, moe_idx, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
@@ -1533,6 +1557,10 @@ public:
                 if (pr.can_p2p) ++p2p_cnt;
                 pr.d_zpeer0 = dalloc<float>((size_t)Tc * 1536);
                 HCK(hipEventCreateWithFlags(&pr.ev_in, hipEventDisableTiming));
+                if (pr.can_p2p) {
+                    HCK(hipStreamCreateWithFlags(&pr.st0, hipStreamNonBlocking));
+                    HCK(hipEventCreateWithFlags(&pr.ev_cp, hipEventDisableTiming));
+                }
                 if (!pr.can_p2p) {
                     HCK(hipHostMalloc((void**)&pr.h_z, (size_t)Tc * 1536 * 2, hipHostMallocPortable));
                     HCK(hipHostMalloc((void**)&pr.h_idx, (size_t)Tc * 16 * 4, hipHostMallocPortable));
