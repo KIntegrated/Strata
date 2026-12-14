@@ -2528,6 +2528,8 @@ __global__ void __launch_bounds__(256) k_prep_q_dec(const uint8_t* __restrict__ 
     for (int m = 0; m < MT; ++m)
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[m][k] = 0.f;
+    // the rows' loads are independent: unrolling lets them overlap (the loop was a chain of 24 memory latencies); bit-identical, same order
+#pragma unroll (MT >= 8 ? 2 : 4)
     for (int ii = 0; ii < 24; ++ii) {
         const int i = wave * 24 + ii;
         const uint8_t* blk = kvb + ((size_t)h * 448 + i) * (2 * SB) + s * SB;
@@ -2571,52 +2573,76 @@ __global__ void __launch_bounds__(256) k_prep_q_dec(const uint8_t* __restrict__ 
     }
 }
 
-// o[t][h][j] = sigmoid(gate) * sum_c Wv[h*448+192+j][c] * ctx[t][h][c]. grid (NH, 256/16), 8 waves x 2 rows.
-// Stages ctx[0..MT-1][h][0..511] in LDS (<= 8 KB) and uses packed fdot2 (zero xv VGPRs, 100% bit-identical across MT = 1..8).
-template <int FMT, int MT>
+// o[t][h][j] = sigmoid(gate) * sum_c Wv[h*448+192+j][c] * ctx[t][h][c]. grid (NH, 256/(8*RW)), 8 groups of 32 lanes x RW rows.
+// Stages ctx[0..MT-1][h][0..511] in LDS (<= 8 KB) and uses packed fdot2 (zero xv VGPRs, 100% bit-identical across MT = 1..8 and RW).
+// The weights of a group's rows do not depend on ctx: they are loaded before the staging barrier. The RW x MT outputs of a group are
+// finished in parallel by RW x MT lanes (formerly one shuffle reduction + IEEE sigmoid per output with one active lane: the cost that grew
+// with M, 20 -> 128 us from M = 1 to 8 at NH = 64; now 17 -> 38 us, bit-identical).
+template <int FMT, int MT, int RW>
 __global__ void __launch_bounds__(256) k_vup_dec(const uint8_t* __restrict__ kvb, const __half* __restrict__ ctx, const float* __restrict__ gate, __half* __restrict__ o, int M, int NH) {
     constexpr int SB = dq::Info<FMT>::SB;
+    constexpr int NO = RW * MT;  // outputs of one 32-lane group
     const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-    const int j0 = (blockIdx.y * 8 + wave) * 2;
+    const int j0 = (blockIdx.y * 8 + wave) * RW;
     __shared__ __align__(16) uint4 xs[MT * 64];
+    __shared__ float red[8][NO][33];  // per 32-lane group: the 32 lane partials of each output (pitch 33: conflict-free reads)
+    float eff[RW][2];
+    uint32_t wp[RW][2][4];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const uint8_t* row = kvb + ((size_t)h * 448 + 192 + j0 + r) * (2 * SB);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            eff[r][s] = dq::sb_scale(row + s * SB, lane);
+            dq::decode8_h2<FMT>(row + s * SB + 6, lane, wp[r][s]);
+        }
+    }
     for (int idx = tid; idx < MT * 64; idx += 256) {
         const int m = idx >> 6, c8 = idx & 63;
         xs[idx] = m < M ? *reinterpret_cast<const uint4*>(ctx + ((size_t)m * NH + h) * MLA_KV_LORA + c8 * 8) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        const uint8_t* row = kvb + ((size_t)h * 448 + 192 + j0 + r) * (2 * SB);
+    for (int r = 0; r < RW; ++r) {
         float acc[MT];
 #pragma unroll
         for (int m = 0; m < MT; ++m) acc[m] = 0.f;
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
-            const uint8_t* blk = row + s * SB;
-            const float eff = dq::sb_scale(blk, lane);
-            uint32_t wp[4];
-            dq::decode8_h2<FMT>(blk + 6, lane, wp);
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 const uint4 xv = xs[m * 64 + s * 32 + lane];
                 float p = 0.f;
-                p = h2_dot_f32(wp[0], xv.x, p);
-                p = h2_dot_f32(wp[1], xv.y, p);
-                p = h2_dot_f32(wp[2], xv.z, p);
-                p = h2_dot_f32(wp[3], xv.w, p);
-                acc[m] += eff * p;
+                p = h2_dot_f32(wp[r][s][0], xv.x, p);
+                p = h2_dot_f32(wp[r][s][1], xv.y, p);
+                p = h2_dot_f32(wp[r][s][2], xv.z, p);
+                p = h2_dot_f32(wp[r][s][3], xv.w, p);
+                acc[m] += eff[r][s] * p;
             }
         }
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            float v = acc[m];
+        for (int m = 0; m < MT; ++m) red[wave][r * MT + m][lane] = acc[m];
+    }
+    __syncthreads();
+    // lane q < NO finishes output q = (r, m): the 32 partials are summed in exactly the order the xor-16..1 butterfly gave lane 0
+    // (v_i + v_(i+16), then + 8, + 4, + 2, + 1), so the result is bit-identical to the former per-output shuffle reduction
+    if (lane < NO) {
+        const int r = lane / MT, m = lane % MT;
+        if (m < M) {
+            const float* pv = red[wave][lane];
+            float a[16];
 #pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off, 32);
-            if (lane == 0 && m < M) {
-                const size_t gi = (size_t)m * NH * MLA_VHEAD + (size_t)h * MLA_VHEAD + j0 + r;
-                if (gate) v *= 1.0f / (1.0f + expf(-gate[gi]));
-                o[gi] = __float2half(v);
-            }
+            for (int q = 0; q < 16; ++q) a[q] = pv[q] + pv[q + 16];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) a[q] = a[q] + a[q + 8];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) a[q] = a[q] + a[q + 4];
+#pragma unroll
+            for (int q = 0; q < 2; ++q) a[q] = a[q] + a[q + 2];
+            float v = a[0] + a[1];
+            const size_t gi = (size_t)m * NH * MLA_VHEAD + (size_t)h * MLA_VHEAD + j0 + r;
+            if (gate) v *= 1.0f / (1.0f + expf(-gate[gi]));
+            o[gi] = __float2half(v);
         }
     }
 }
@@ -2631,12 +2657,13 @@ static void launch_prep_dec(hipStream_t s, const void* kvb, const float* q_b, __
 }
 template <int FMT>
 static void launch_vup_dec(hipStream_t s, const void* kvb, const __half* ctx, const float* gate, __half* o, int M, int NH) {
-    dim3 grid(NH, MLA_VHEAD / 16);
-    if (M <= 1) hipLaunchKernelGGL((k_vup_dec<FMT, 1>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
-    else if (M <= 2) hipLaunchKernelGGL((k_vup_dec<FMT, 2>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
-    else if (M <= 4) hipLaunchKernelGGL((k_vup_dec<FMT, 4>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
-    else if (M <= 6) hipLaunchKernelGGL((k_vup_dec<FMT, 6>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
-    else hipLaunchKernelGGL((k_vup_dec<FMT, 8>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
+    constexpr int RW = 2;  // measured: RW 4 is within 1 us at M <= 4 and 17% slower at M = 8
+    dim3 grid(NH, MLA_VHEAD / (8 * RW));
+    if (M <= 1) hipLaunchKernelGGL((k_vup_dec<FMT, 1, RW>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
+    else if (M <= 2) hipLaunchKernelGGL((k_vup_dec<FMT, 2, RW>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
+    else if (M <= 4) hipLaunchKernelGGL((k_vup_dec<FMT, 4, RW>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
+    else if (M <= 6) hipLaunchKernelGGL((k_vup_dec<FMT, 6, RW>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
+    else hipLaunchKernelGGL((k_vup_dec<FMT, 8, RW>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
 }
 }  // namespace
 
