@@ -518,6 +518,49 @@ __global__ void __launch_bounds__(256) k_moe_dn_dec1_wl(const uint8_t* __restric
     }
 }
 
+// The same kernels restricted to three weight formats (chosen on the host from the formats the loaded experts use): the full kernels
+// carry every format's code path and its register needs (108 / 124 VGPRs -> 2 waves per SIMD); each format's arithmetic is unchanged.
+template <int F0, int F1, int F2>
+__global__ void __launch_bounds__(256) k_moe_gu_dec1_wl3(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const __half* __restrict__ z,
+                                                         const int* __restrict__ off, const int* __restrict__ pairs, const int* __restrict__ wl1, const int* __restrict__ n1,
+                                                         __half* __restrict__ h2, const float* __restrict__ zf) {
+    if ((int)blockIdx.y >= *n1) return;
+    const int e = wl1[blockIdx.y];
+    const int base = off[e];
+    const int tok = pairs[base] >> 4;
+    const ExpertDev ed = ex[e];
+    __shared__ uint4 xs[192];
+    uint4 zv = make_uint4(0, 0, 0, 0);
+    if (threadIdx.x < 192) zv = load_z8(z ? z + (size_t)tok * MOE_D : nullptr, zf ? zf + (size_t)tok * MOE_D : nullptr, threadIdx.x);
+    const int wave = threadIdx.x >> 5;
+    const int r = blockIdx.x * 8 + wave;
+    const uint8_t* body = sec4 + ed.body_off;
+    const uint8_t* gu = body + 3072;
+    const __half* sqx = (const __half*)body;
+    if (ed.gu_code == F0) gu1_fmt<F0>(gu, r, base, zv, xs, h2, sqx);
+    else if (ed.gu_code == F1) gu1_fmt<F1>(gu, r, base, zv, xs, h2, sqx);
+    else gu1_fmt<F2>(gu, r, base, zv, xs, h2, sqx);
+}
+template <int F0, int F1, int F2>
+__global__ void __launch_bounds__(256) k_moe_dn_dec1_wl3(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
+                                                         const int* __restrict__ off, const int* __restrict__ pairs, const int* __restrict__ wl1, const int* __restrict__ n1,
+                                                         const __half* __restrict__ h2, float* __restrict__ y) {
+    if ((int)blockIdx.y >= *n1) return;
+    const int e = wl1[blockIdx.y];
+    const int base = off[e];
+    const int pid = pairs[base];
+    const ExpertDev ed = ex[e];
+    __shared__ uint4 xs[192];
+    uint4 hv = make_uint4(0, 0, 0, 0);
+    if (threadIdx.x < 192) hv = *(const uint4*)(h2 + (size_t)base * MOE_D + threadIdx.x * 8);
+    const int wave = threadIdx.x >> 5;
+    const uint8_t* dn = sec4 + ed.body_off + ed.dn_off;
+    const int r0 = (blockIdx.x * 8 + wave) * 2;
+    if (ed.dn_code == F0) dn1_fmt<F0>(dn, r0, pid, hv, xs, topk_w, y);
+    else if (ed.dn_code == F1) dn1_fmt<F1>(dn, r0, pid, hv, xs, topk_w, y);
+    else dn1_fmt<F2>(dn, r0, pid, hv, xs, topk_w, y);
+}
+
 #if !HY4_CUDA
 // ---------------------------------------------------------------- RDNA2 Wave32 sdot4 grouped MoE GEMMs (no WMMA, all 8 waves active, K-major int4 LDS reads)
 // Gate/up: block handles 32 gate rows (0..31) + 32 up rows (32..63) of expert e across BM tokens (BM in {16, 32, 64}).
@@ -1469,6 +1512,9 @@ inline void launch_moe_rdna2(hipStream_t s, const uint8_t* sec4_base, const Expe
 // z_out: float [M][1536] (overwritten = sum over the 16 slots of w * y). ws: moe_ws_bytes(M) bytes of device memory.
 // tuning knob: for M <= moe_dec_max_m() the GEMV-style decode kernels run, above it the grouped WMMA kernels with the smallest token tile per expert
 namespace skd {
+// Bit masks (1 << code) of the gate/up and down weight formats of the loaded experts (set by the runner; 0 = unknown, use the full kernels)
+inline int& moe_gu_fmt_mask() { static int v = 0; return v; }
+inline int& moe_dn_fmt_mask() { static int v = 0; return v; }
 inline int& moe_has_cpu() { static int v = 0; return v; }  // 1 = some experts are CPU-resident (ExpertDev.pad != 0): their y rows are zeroed
 #if HY4_CUDA
 #define HY4_MOE_DEC_MAXM 8  // the MT = 16 decode kernels need 49 KB of static shared memory
@@ -1510,8 +1556,19 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
     if (M <= skd::moe_dec_max_m() && M <= HY4_MOE_DEC_MAXM) {
         // Experts with cnt == 1 run the fast raw-load-pipelined 1-token kernels (3 KB LDS, ~223 GB/s);
         // experts with cnt >= 2 run k_moe_*_dec<MT> on the compact wlm list (wl64 / wcnt+2). Bit-identical to M=1!
-        hipLaunchKernelGGL(skd::k_moe_gu_dec1_wl, dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, experts, z, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, z_f32);
-        hipLaunchKernelGGL(skd::k_moe_dn_dec1_wl, dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, experts, topk_w, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, w.y);
+        // Experts all in S3/S4/S5 (gate/up) and S4/S5/S6 (down), as in SQ-96: the format-restricted kernels (69 / 77 instead of 107 / 122
+        // VGPRs, 3 instead of 2 waves per SIMD), same arithmetic per format. HY4_MOE_WL3=0: the full kernels.
+        static const int wl3_env = getenv("HY4_MOE_WL3") ? atoi(getenv("HY4_MOE_WL3")) : 1;
+        constexpr int GU3 = (1 << FMT_S3) | (1 << FMT_S4) | (1 << FMT_S5), DN3 = (1 << FMT_S4) | (1 << FMT_S5) | (1 << FMT_S6);
+        const int gm = skd::moe_gu_fmt_mask(), dm = skd::moe_dn_fmt_mask();
+        const bool wl3 = wl3_env && gm && dm && (gm & ~GU3) == 0 && (dm & ~DN3) == 0;
+        if (wl3) {
+            hipLaunchKernelGGL((skd::k_moe_gu_dec1_wl3<FMT_S3, FMT_S4, FMT_S5>), dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, experts, z, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, z_f32);
+            hipLaunchKernelGGL((skd::k_moe_dn_dec1_wl3<FMT_S4, FMT_S5, FMT_S6>), dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, experts, topk_w, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, w.y);
+        } else {
+            hipLaunchKernelGGL(skd::k_moe_gu_dec1_wl, dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, experts, z, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, z_f32);
+            hipLaunchKernelGGL(skd::k_moe_dn_dec1_wl, dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, experts, topk_w, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, w.y);
+        }
         if (M > 1) {
             const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
 #define HY4_DEC(MT)                                                                                                                                             \

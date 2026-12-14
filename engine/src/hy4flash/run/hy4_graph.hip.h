@@ -1508,6 +1508,13 @@ public:
             }
             d_experts = dalloc<ExpertDev>(41 * 512);
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+            int gm = 0, dm = 0;
+            for (int i = 0; i < 41 * 512; ++i) {
+                gm |= 1 << g.experts[i].gu_code;
+                dm |= 1 << g.experts[i].dn_code;
+            }
+            skd::moe_gu_fmt_mask() = gm;
+            skd::moe_dn_fmt_mask() = dm;
         }
 #if HY4_CUDA || HY4_HIP_PEERS
 #ifdef STRATA_HY4_DISTRIBUTED
