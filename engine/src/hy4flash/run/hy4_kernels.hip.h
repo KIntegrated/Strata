@@ -189,6 +189,61 @@ __global__ void __launch_bounds__(256) k_f32_gemv_t(const float* __restrict__ W,
     }
 }
 
+// ---- k_f32_gemv_t with RB rows per block and every W load of the block issued before the first FMA (K == 3072: 3 float4 per thread and row).
+// Per row the arithmetic is k_f32_gemv_t's: the same per-thread k4 order and expression, the same 32-lane xor tree, the same wave order.
+template <int MT, int RB>
+__global__ void __launch_bounds__(256) k_f32_gemv_rb(const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, int N, int M) {
+    constexpr int K = 3072, KI = K / 4 / 256;
+    __shared__ float sh[RB][MT][8];
+    const int n0 = blockIdx.x * RB, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    float4 wv[RB][KI];
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+        const float4* w4 = (const float4*)(W + (size_t)min(n0 + r, N - 1) * K);
+#pragma unroll
+        for (int i = 0; i < KI; ++i) wv[r][i] = w4[tid + 256 * i];
+    }
+    float acc[RB][MT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[r][m] = 0.f;
+#pragma unroll
+    for (int i = 0; i < KI; ++i) {
+        const int k4 = tid + 256 * i;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const float4 xv = ((const float4*)(X + (size_t)m * K))[k4];
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    const float4 w = wv[r][i];
+                    acc[r][m] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float v = acc[r][m];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
+            if (lane == 0) sh[r][m][wave] = v;
+        }
+    __syncthreads();
+    if (tid < RB * MT) {
+        const int r = tid / MT, m = tid % MT;
+        if (m < M && n0 + r < N) {
+            float t = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) t += sh[r][m][w];
+            Y[(size_t)m * N + n0 + r] = t;
+        }
+    }
+}
+
 // ---- F32 GEMV for the router: one block per output row, M <= 16 tokens; W [N][K] f32, X [M][K] f32, Y [M][N]
 __global__ void __launch_bounds__(256) k_f32_gemv(const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, int N, int K, int M) {
     __shared__ float sh[32];
@@ -564,6 +619,108 @@ __global__ void __launch_bounds__(32) k_router_topk_w32(const float* __restrict_
         }
         (void)inv;
     }
+}
+
+// router logits [T][N] = X [T][K] . W^T. K == 3072, T <= 16: k_f32_gemv_rb (2 rows per block, 4x faster than one row per block on gfx906), one
+// arithmetic for every T <= 16, so a verify window's rows equal plain decode bitwise (k_f32_gemv, used before for T = 9..16, did not). Otherwise the
+// previous kernels.
+template <int MT>
+inline void launch_f32_gemv_rb(hipStream_t st, const float* W, const float* X, float* Y, int N, int T) {
+    hipLaunchKernelGGL((k_f32_gemv_rb<MT, 2>), dim3((N + 1) / 2), dim3(256), 0, st, W, X, Y, N, T);
+}
+inline void launch_router_gemv(hipStream_t st, const float* W, const float* X, float* Y, int N, int K, int T) {
+    if (K == 3072 && T <= 16) {
+        if (T <= 1) launch_f32_gemv_rb<1>(st, W, X, Y, N, T);
+        else if (T <= 2) launch_f32_gemv_rb<2>(st, W, X, Y, N, T);
+        else if (T <= 4) launch_f32_gemv_rb<4>(st, W, X, Y, N, T);
+        else if (T <= 6) launch_f32_gemv_rb<6>(st, W, X, Y, N, T);
+        else if (T <= 8) launch_f32_gemv_rb<8>(st, W, X, Y, N, T);
+        else launch_f32_gemv_rb<16>(st, W, X, Y, N, T);
+        return;
+    }
+    if (T <= 1) hipLaunchKernelGGL((k_f32_gemv_t<1>), dim3(N), dim3(256), 0, st, W, X, Y, N, K, T);
+    else if (T <= 2) hipLaunchKernelGGL((k_f32_gemv_t<2>), dim3(N), dim3(256), 0, st, W, X, Y, N, K, T);
+    else if (T <= 4) hipLaunchKernelGGL((k_f32_gemv_t<4>), dim3(N), dim3(256), 0, st, W, X, Y, N, K, T);
+    else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(N), dim3(256), 0, st, W, X, Y, N, K, T);
+    else if (T <= 8) hipLaunchKernelGGL((k_f32_gemv_t<8>), dim3(N), dim3(256), 0, st, W, X, Y, N, K, T);
+    else if (T <= 16) hipLaunchKernelGGL(k_f32_gemv, dim3(N), dim3(256), 0, st, W, X, Y, N, K, T);
+    else hipLaunchKernelGGL(k_f32_gemm, dim3(8, (T + 63) / 64), dim3(256), 0, st, W, X, Y, N, K, T);
+}
+
+// ---- rank-based top-16 router (E = 512, one thread per expert, block 512), two stages under the total order the sequential kernels use (larger
+// score first, then smaller index): (1) the top 16 of each group of 64 experts by rank inside the group, (2) the 128 candidates ranked against each
+// other. The global top 16 lies inside the union of the group top 16s, so slot k gets the same expert as k_router_topk_w32, and the weights are summed
+// in the same slot order: bit-identical, without a serial chain of 16 cross-lane arg-max rounds.
+__device__ __forceinline__ bool topk_beats(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+__global__ void __launch_bounds__(512) k_router_topk_rank(const float* __restrict__ logits, const float* __restrict__ bias, int32_t* __restrict__ idx, float* __restrict__ w,
+                                                          float scale, const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr) {
+    __shared__ __align__(16) float ss[512];
+    __shared__ float sp[512];
+    __shared__ __align__(16) float cv[128];
+    __shared__ __align__(16) int ci[128];
+    __shared__ float cp[16];
+    __shared__ int ch[16];
+    __shared__ float s_den;
+    const int e = threadIdx.x;
+    const float p = sigmoidf_(logits[(size_t)blockIdx.x * 512 + e]);
+    const float v = p + bias[e];
+    ss[e] = v;
+    sp[e] = p;
+    __syncthreads();
+    {
+        const int g0 = e & ~63;
+        const float4* s4 = reinterpret_cast<const float4*>(ss + g0);
+        int r = 0;
+#pragma unroll
+        for (int j4 = 0; j4 < 16; ++j4) {
+            const float4 o = s4[j4];
+            const int j = g0 + j4 * 4;
+            r += topk_beats(o.x, j, v, e) ? 1 : 0;
+            r += topk_beats(o.y, j + 1, v, e) ? 1 : 0;
+            r += topk_beats(o.z, j + 2, v, e) ? 1 : 0;
+            r += topk_beats(o.w, j + 3, v, e) ? 1 : 0;
+        }
+        if (r < 16) { cv[(g0 >> 2) + r] = v; ci[(g0 >> 2) + r] = e; }
+    }
+    __syncthreads();
+    if (e < 128) {
+        const float myv = cv[e];
+        const int mye = ci[e];
+        const float4* v4 = reinterpret_cast<const float4*>(cv);
+        const int4* i4 = reinterpret_cast<const int4*>(ci);
+        int r = 0;
+#pragma unroll 8
+        for (int j4 = 0; j4 < 32; ++j4) {
+            const float4 o = v4[j4];
+            const int4 oi = i4[j4];
+            r += topk_beats(o.x, oi.x, myv, mye) ? 1 : 0;
+            r += topk_beats(o.y, oi.y, myv, mye) ? 1 : 0;
+            r += topk_beats(o.z, oi.z, myv, mye) ? 1 : 0;
+            r += topk_beats(o.w, oi.w, myv, mye) ? 1 : 0;
+        }
+        if (r < 16) { ch[r] = mye; cp[r] = sp[mye]; }
+    }
+    __syncthreads();
+    if (e == 0) {
+        float sum = 0.f;
+        for (int k = 0; k < 16; ++k) sum += cp[k];
+        s_den = sum + 1e-20f;
+    }
+    __syncthreads();
+    if (e < 16) {
+        idx[(size_t)blockIdx.x * 16 + e] = ch[e];
+        w[(size_t)blockIdx.x * 16 + e] = cp[e] / s_den * scale;
+        if (rec) rec[e] = ex_layer[ch[e]];
+    }
+}
+
+// TN_TOPK launch: the two-stage rank kernel on HIP (gfx906: 14 us vs 32 us for one row), the single-wave kernel elsewhere; same results
+inline void launch_router_topk16(hipStream_t st, int T, const float* logits, const float* bias, int32_t* idx, float* w, float scale, const uint4* ex_layer, uint4* rec) {
+#if HY4_CUDA
+    hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, logits, bias, idx, w, 16, scale, ex_layer, rec);
+#else
+    hipLaunchKernelGGL(k_router_topk_rank, dim3(T), dim3(512), 0, st, logits, bias, idx, w, scale, ex_layer, rec);
+#endif
 }
 
 // ---- argmax over logits [V] (one row) -> token id; 1 block of 1024
