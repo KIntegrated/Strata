@@ -269,7 +269,7 @@ struct LinMulti {
     int njobs = 0, total_blocks = 0, total_blocks1 = 0, K = 0, fmt = 0;
 };
 
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIP_DP4A
 }  // namespace hy4
 #include "sk_dp4a_cuda.hip.h"
 namespace hy4 {
@@ -277,7 +277,7 @@ namespace hy4 {
 
 // production decode entry: S_K weights, 1 <= M <= 16 (K % 256 == 0, X 16-byte aligned)
 inline void linear_h_gemv(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIP_DP4A
     if (skd::linear_h_gemv_dp4a(s, fmt, W, N, K, X, Y, M)) return;
 #endif
     switch (fmt) {
@@ -408,7 +408,7 @@ __device__ __forceinline__ uint32_t byte_at4(const uint32_t (&w)[4], int o) {
 
 // Y_i[m][n] = sum_k W_i[n][k] X[m][k] for all jobs i, 1 <= M <= 16, one launch. Each Y_i is a separate float [M][N_i] buffer.
 inline void linear_h_multi(hipStream_t s, const LinMulti& d, const __half* X, int M) {
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIP_DP4A
     if (skd::linear_h_multi_dp4a(s, d, X, M)) return;
 #endif
     switch (d.fmt) {

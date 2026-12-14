@@ -1,14 +1,25 @@
 // sk_dp4a_cuda.hip.h - CUDA __dp4a INT8 S_K x two-term Q8_1 decode/verify GEMV & MoE kernels (sm_61+ / sm_70 / sm_75 / sm_80+)
+// HIP (HY4_HIP_DP4A): the same kernels with v_dot4_i32_i8 (sdot4_i32), opt-in with HY4_DP4A=1 (slower than the fp16 GEMV on
+// gfx906 as written; see use_dp4a_gemv()). Correct on wave64: max rel_err 2.1e-5 vs linear_h_ref in sk_bench.
+// The 32-lane logical warps (tid >> 5) and the 8-lane quantization groups stay inside one wave64, so the layout is unchanged.
 //
 // Quantizes each 64-element sub-group of X in LDS to two-term Q8_1 (x ~= da*qa + db*qb, ~14-bit precision: <1e-4 rel_err,
 // matching FP16/FP32 reference KL parity) in even/odd packed int8x4 layout, then evaluates S2..S8 weight dots with __dp4a.
 // Every token m is quantized and evaluated independently of M, so M=1..16 rows are bitwise batch-invariant (DFly2 == plain).
 // Included from skfast.hip.h after LinJob / LinMulti / load_q_raw are defined.
 #pragma once
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIP_DP4A
 
 namespace hy4 {
 namespace skd {
+
+#if HY4_CUDA
+#define HY4_SHFL_XOR8(v, off) __shfl_xor_sync(0xffffffffu, (v), (off), 8)
+__device__ __forceinline__ int dp4a_i8(int a, int b, int c) { return hy4_dp4a(a, b, c); }
+#else
+#define HY4_SHFL_XOR8(v, off) __shfl_xor((v), (off), 8)
+__device__ __forceinline__ int dp4a_i8(int a, int b, int c) { return sdot4_i32(a, b, c); }
+#endif
 
 __device__ __forceinline__ int pack_i8x4(int a, int b, int c, int d) {
     return (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((d & 0xFF) << 24);
@@ -62,9 +73,9 @@ __device__ __forceinline__ void quant8_sub64(const float (&x)[8], int2& qa_out, 
     float am = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(x[i]));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1, 8));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2, 8));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4, 8));
+    am = fmaxf(am, HY4_SHFL_XOR8(am, 1));
+    am = fmaxf(am, HY4_SHFL_XOR8(am, 2));
+    am = fmaxf(am, HY4_SHFL_XOR8(am, 4));
     const float da = am * (1.0f / 127.0f);
     const float inva = da > 0.f ? (1.0f / da) : 0.f;
     int qa[8];
@@ -80,9 +91,9 @@ __device__ __forceinline__ void quant8_sub64(const float (&x)[8], int2& qa_out, 
         r[i] = x[i] - da * (float)q;
         amb = fmaxf(amb, fabsf(r[i]));
     }
-    amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 1, 8));
-    amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 2, 8));
-    amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 4, 8));
+    amb = fmaxf(amb, HY4_SHFL_XOR8(amb, 1));
+    amb = fmaxf(amb, HY4_SHFL_XOR8(amb, 2));
+    amb = fmaxf(amb, HY4_SHFL_XOR8(amb, 4));
     const float db = amb * (1.0f / 127.0f);
     const float invb = db > 0.f ? (1.0f / db) : 0.f;
     int qb[8];
@@ -94,12 +105,12 @@ __device__ __forceinline__ void quant8_sub64(const float (&x)[8], int2& qa_out, 
         qb[i] = q;
         sqb += q;
     }
-    sqa += __shfl_xor_sync(0xffffffffu, sqa, 1, 8);
-    sqa += __shfl_xor_sync(0xffffffffu, sqa, 2, 8);
-    sqa += __shfl_xor_sync(0xffffffffu, sqa, 4, 8);
-    sqb += __shfl_xor_sync(0xffffffffu, sqb, 1, 8);
-    sqb += __shfl_xor_sync(0xffffffffu, sqb, 2, 8);
-    sqb += __shfl_xor_sync(0xffffffffu, sqb, 4, 8);
+    sqa += HY4_SHFL_XOR8(sqa, 1);
+    sqa += HY4_SHFL_XOR8(sqa, 2);
+    sqa += HY4_SHFL_XOR8(sqa, 4);
+    sqb += HY4_SHFL_XOR8(sqb, 1);
+    sqb += HY4_SHFL_XOR8(sqb, 2);
+    sqb += HY4_SHFL_XOR8(sqb, 4);
     qa_out = make_int2(pack_i8x4(qa[0], qa[2], qa[4], qa[6]), pack_i8x4(qa[1], qa[3], qa[5], qa[7]));
     qb_out = make_int2(pack_i8x4(qb[0], qb[2], qb[4], qb[6]), pack_i8x4(qb[1], qb[3], qb[5], qb[7]));
     da_out = da;
@@ -193,8 +204,8 @@ __device__ __forceinline__ void gemv_dp4a_body(const uint8_t* __restrict__ W, in
                 decode_eo8<FMT>(blk + 6, lane, we, wo);
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
-                    const int ia = hy4_dp4a(we, qav[m].x, hy4_dp4a(wo, qav[m].y, 0));
-                    const int ib = hy4_dp4a(we, qbv[m].x, hy4_dp4a(wo, qbv[m].y, 0));
+                    const int ia = dp4a_i8(we, qav[m].x, dp4a_i8(wo, qav[m].y, 0));
+                    const int ib = dp4a_i8(we, qbv[m].x, dp4a_i8(wo, qbv[m].y, 0));
                     float dot = fmaf(dav[m], (float)ia, dbv[m] * (float)ib);
                     if constexpr (FMT != FMT_S8) dot = fmaf(-HH, sxv[m], dot);
                     acc[r][m] = fmaf(eff, dot, acc[r][m]);
@@ -236,7 +247,15 @@ inline bool use_dp4a_gemv() {
             cached = atoi(e) != 0 ? 1 : 0;
         } else {
             hipDeviceProp_t dp{};
+#if HY4_CUDA
             cached = (hipGetDeviceProperties(&dp, 0) == hipSuccess && dp.major < 8) ? 1 : 0;
+#else
+            // AMD: off by default. sk_bench on gfx906 (MI50) measured it slower than the fp16 GEMV at every shape (o_proj S5
+            // [3072,16384]: 131 vs 272 GB/s at M=1, 46 vs 108 at M=8): every block re-quantizes all of X, and the two-term
+            // dot (4 sdot4 + scale math per 8 weights per token) issues no fewer instructions than 4 v_dot2_f32_f16.
+            (void)dp;
+            cached = 0;
+#endif
         }
     }
     return cached != 0;
@@ -295,6 +314,7 @@ inline bool linear_h_multi_dp4a(hipStream_t s, const LinMulti& d, const __half* 
     }
 }
 
+#undef HY4_SHFL_XOR8
 }  // namespace skd
 }  // namespace hy4
-#endif  // HY4_CUDA
+#endif  // HY4_CUDA || HY4_HIP_DP4A

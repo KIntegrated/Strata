@@ -326,6 +326,11 @@ __device__ __forceinline__ const void* shfl_ptr(const void* p, int src) {
 #ifndef HY4_CUDA
 #define HY4_CUDA 0
 #endif
+// HY4_HIP_DP4A: 1 builds the int8 (sdot4) two-term Q8_1 decode/verify GEMV of sk_dp4a_cuda.hip.h on HIP; opt-in at run time
+// with HY4_DP4A=1 (off by default: slower than the fp16 GEMV on gfx906, see sk_dp4a_cuda.hip.h).
+#ifndef HY4_HIP_DP4A
+#define HY4_HIP_DP4A 1
+#endif
 // HY4_HIP_PEERS: 1 builds the multi-GPU expert split (`--gpus 0,1`; experts on peer AMD GPUs) by default on HIP.
 #ifndef HY4_HIP_PEERS
 #define HY4_HIP_PEERS 1
