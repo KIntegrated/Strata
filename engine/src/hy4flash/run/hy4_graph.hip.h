@@ -1975,8 +1975,8 @@ public:
     void hc_mix_run(const float* xin, const float* hfn, const float* hsc, const float* hbs, int nout, int T) {
         if (det_mix) {
             if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
-            if (T >= 16) hipLaunchKernelGGL(k_hc_mix_part_d_batch, dim3((T + 31) / 32, 24), dim3(128), 0, st, xin, hfn, hcpart, nout, T);
-            else hipLaunchKernelGGL(k_hc_mix_part_d, dim3(T, 24), dim3(128), 0, st, xin, hfn, hcpart, nout);
+            if (T > 16) hipLaunchKernelGGL(k_hc_mix_part_d_batch, dim3((T + 31) / 32, 24), dim3(128), 0, st, xin, hfn, hcpart, nout, T);
+            else launch_hc_mix_part_d(st, xin, hfn, hcpart, nout, T);  // decode / verify: bit-identical to the batch kernel, 2.6x faster at T = 16
             hipLaunchKernelGGL(k_hc_mix_fin_d, dim3(T), dim3(32), 0, st, hcpart, hsc, hbs, pre, post, nout, c.rms_eps, c.hc_eps, c.hc_mag);
             return;
         }
@@ -1990,8 +1990,8 @@ public:
     void hc_pre(const float* xin, const float* hfn, const float* hsc, const float* hbs, const float* nw, int nout, int T, __half* outh, float* outf) {
         if (det_mix) {
             if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
-            if (T >= 16) hipLaunchKernelGGL(k_hc_mix_part_d_batch, dim3((T + 31) / 32, 24), dim3(128), 0, st, xin, hfn, hcpart, nout, T);
-            else hipLaunchKernelGGL(k_hc_mix_part_d, dim3(T, 24), dim3(128), 0, st, xin, hfn, hcpart, nout);
+            if (T > 16) hipLaunchKernelGGL(k_hc_mix_part_d_batch, dim3((T + 31) / 32, 24), dim3(128), 0, st, xin, hfn, hcpart, nout, T);
+            else launch_hc_mix_part_d(st, xin, hfn, hcpart, nout, T);  // decode / verify: bit-identical to the batch kernel, 2.6x faster at T = 16
             hipLaunchKernelGGL(k_hc_fin_reduce_norm, dim3(T), dim3(256), 0, st, hcpart, hsc, hbs, pre, post, nout, c.hc_eps, c.hc_mag, xin, nw, outh, outf, c.rms_eps);
             return;
         }

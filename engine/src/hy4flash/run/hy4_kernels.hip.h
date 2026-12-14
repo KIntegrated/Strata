@@ -805,19 +805,30 @@ __global__ void k_engram_apply(float* __restrict__ x, const float* __restrict__ 
 
 // ---- deterministic iHC mix (no float atomics): every slab writes its 9 partial sums to part[t][slab][9], the finisher adds the 24 slabs in a fixed order.
 // Same maths as k_hc_mix_part + k_hc_mix_fin; used when the output must not depend on the scheduling (speculative decoding compares against plain decode).
-__global__ void k_hc_mix_part_d(const float* __restrict__ x, const float* __restrict__ fn, float* __restrict__ part, int nout) {
-    const int K = NHC * HID;
-    int t = blockIdx.x, slab = blockIdx.y;
-    const float* xt = x + (size_t)t * K;
+template <int NOUT>
+__global__ void __launch_bounds__(128) k_hc_mix_part_d(const float* __restrict__ x, const float* __restrict__ fn, float* __restrict__ part) {
+    // NOUT (4 or 8) is a template parameter so all 4 x 9 loads of a thread are unconditional and issued before the first use. The sum of
+    // squares is an explicit fma: the order and rounding match k_hc_mix_part_d_batch bit for bit (and the former runtime-nout kernel).
+    constexpr int K = NHC * HID;
+    const int t = blockIdx.x, slab = blockIdx.y, tid = threadIdx.x;
+    const float* xt = x + (size_t)t * K + slab * 512 + tid;
+    const float* fb = fn + slab * 512 + tid;
+    float xv[4], fv[4][NOUT];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xv[i] = xt[i * 128];
+#pragma unroll
+        for (int j = 0; j < NOUT; ++j) fv[i][j] = fb[(size_t)j * K + i * 128];
+    }
     float ss = 0, a[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) a[j] = 0;
-    for (int k = slab * 512 + threadIdx.x; k < (slab + 1) * 512; k += 128) {
-        float v = xt[k];
-        ss += v * v;
 #pragma unroll
-        for (int j = 0; j < 8; ++j)
-            if (j < nout) a[j] += v * fn[(size_t)j * K + k];
+    for (int i = 0; i < 4; ++i) {
+        const float v = xv[i];
+        ss = __fmaf_rn(v, v, ss);
+#pragma unroll
+        for (int j = 0; j < NOUT; ++j) a[j] += v * fv[i][j];
     }
     float vals[9];
 #pragma unroll
@@ -827,17 +838,18 @@ __global__ void k_hc_mix_part_d(const float* __restrict__ x, const float* __rest
     for (int j = 0; j < 9; ++j)
         for (int o = 16; o > 0; o >>= 1) vals[j] += __shfl_xor(vals[j], o);
     __shared__ float shv[9][4];
-    if ((threadIdx.x & 31) == 0)
+    if ((tid & 31) == 0)
 #pragma unroll
-        for (int j = 0; j < 9; ++j) shv[j][threadIdx.x >> 5] = vals[j];
+        for (int j = 0; j < 9; ++j) shv[j][tid >> 5] = vals[j];
     __syncthreads();
-    if (threadIdx.x < 9) {
-        const int j = threadIdx.x;
-        part[((size_t)t * 24 + slab) * 9 + j] = (shv[j][0] + shv[j][1]) + (shv[j][2] + shv[j][3]);
-    }
+    if (tid < 9) part[((size_t)t * 24 + slab) * 9 + tid] = (shv[tid][0] + shv[tid][1]) + (shv[tid][2] + shv[tid][3]);
+}
+inline void launch_hc_mix_part_d(hipStream_t st, const float* x, const float* fn, float* part, int nout, int T) {
+    if (nout == 8) hipLaunchKernelGGL(k_hc_mix_part_d<8>, dim3(T, 24), dim3(128), 0, st, x, fn, part);
+    else hipLaunchKernelGGL(k_hc_mix_part_d<4>, dim3(T, 24), dim3(128), 0, st, x, fn, part);
 }
 // ---- batched deterministic iHC mix for prefill (T >= 16): stages fn[0..nout-1][slab*512..+511] once into LDS (16 KB) and processes up to 32 tokens per block in 8x4 sub-batches.
-// Exact bit-for-bit identical summation order to k_hc_mix_part_d, with 32x less fn global read traffic.
+// Exact bit-for-bit identical summation order to k_hc_mix_part_d<NOUT>, with 32x less fn global read traffic.
 __global__ void __launch_bounds__(128) k_hc_mix_part_d_batch(const float* __restrict__ x, const float* __restrict__ fn, float* __restrict__ part, int nout, int T) {
     constexpr int K = NHC * HID;
     const int t0 = blockIdx.x * 32;
@@ -934,10 +946,22 @@ __global__ void __launch_bounds__(256) k_hc_fin_reduce_norm(const float* __restr
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int K = NHC * HID;
+    constexpr int PER = HID / 256;
+    // x does not depend on the slab sums: its loads are issued first and overlap the partial sums
+    const float* xt = x + (size_t)t * K;
+    float xr[4][PER];
+#pragma unroll
+    for (int i = 0; i < PER; ++i)
+#pragma unroll
+        for (int h = 0; h < 4; ++h) xr[h][i] = xt[h * HID + tid + i * 256];
     // 9 threads sum the 24 slabs in the exact same 0..23 order as k_hc_mix_fin_d
     if (tid < 9) {
+        float pv[24];
+#pragma unroll
+        for (int s = 0; s < 24; ++s) pv[s] = part[((size_t)t * 24 + s) * 9 + tid];
         float a = 0.f;
-        for (int s = 0; s < 24; ++s) a += part[((size_t)t * 24 + s) * 9 + tid];
+#pragma unroll
+        for (int s = 0; s < 24; ++s) a += pv[s];
         s_acc[tid] = a;
     }
     __syncthreads();
@@ -952,15 +976,12 @@ __global__ void __launch_bounds__(256) k_hc_fin_reduce_norm(const float* __restr
         }
     }
     __syncthreads();
-    const float* xt = x + (size_t)t * K;
     const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
     float ss = 0.f;
-    constexpr int PER = HID / 256;
     float v[PER];
 #pragma unroll
     for (int i = 0; i < PER; ++i) {
-        const int d = tid + i * 256;
-        const float c = xt[d] * p0 + xt[HID + d] * p1 + xt[2 * HID + d] * p2 + xt[3 * HID + d] * p3;
+        const float c = xr[0][i] * p0 + xr[1][i] * p1 + xr[2][i] * p2 + xr[3][i] * p3;
         v[i] = c;
         ss += c * c;
     }
