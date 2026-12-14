@@ -1663,7 +1663,7 @@ int choose_splits(int M, int NH, int max_keys) {
 #if HY4_CUDA
         : 1;  // CUDA: 1 tile/split maximizes SM occupancy on 128-188 SM Ada/Blackwell GPUs (2.37x faster SWA decode)
 #else
-        : 2;  // tiles per split block (min): 2 = at least 2 tiles of 64 keys
+        : 1;  // tiles per split block (min). gfx906: 1 (was 2) - a decode layer has only NH/16 = 2..4 head tiles, so splits are the parallelism (4x MI50 SQ-96: 35.6 -> 32.2 ms/step at short context)
 #endif
     S = std::min(S, std::max(1, ntiles / div));
     S = std::min(S, 128);
