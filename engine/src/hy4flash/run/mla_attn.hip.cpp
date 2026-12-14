@@ -926,20 +926,75 @@ __device__ __forceinline__ void lds_barrier() { asm volatile("s_waitcnt lgkmcnt(
 // the grid has only NH/16 x S blocks, so the tile's latency is the layer's. Phase 1: each thread scores 4 heads x 1 key; phase 2: each thread
 // owns 4 heads x 1 column per 64-column chunk (half the work per thread of the 128-thread kernel). Each score and each output column is still
 // summed by one thread in the same order; only the softmax denominator adds 8 instead of 4 partial sums. Dequant: q8x4_to_h2 (same fp16 values).
-__global__ void __launch_bounds__(256, 2) k_attend_q8_w8(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ out,
+// QI8 (default): Q's 512 latent dims are quantized per 32 dims to two int8 terms (x/s = hi + lo/254), so QK over the latent is exact integer
+// sdot4 on the raw int8 K bytes (no K dequant, full-rate dot) and scaled once per 32 dims: ~15 bits of Q precision, closer to the fp32
+// reference than fp16 Q (att_bench rel rms 3.5e-4 vs 5.6e-4). The 64 rope dims stay fp16. OCC: 1 or 2 waves/SIMD (see mla_attend).
+template <bool QI8, int OCC>
+__global__ void __launch_bounds__(256, OCC) k_attend_q8_w8(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ out,
                                                       float* __restrict__ part, MlaAttnArgs a, int S, int tps) {
     constexpr int KVP = 72;  // sKV row pitch in halves: 144 B rows are 16-byte aligned (128-bit LDS reads) and 8 rows hit 8 distinct bank groups
     const int rt = blockIdx.x, sp = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int NH = a.NH, RT = NH / 16, h0 = rt * 16;
-    __shared__ __align__(16) _Float16 sQ[16 * QP];
-    __shared__ __align__(16) _Float16 sP[16 * PP];
+    // QI8: Q latent dims as int8 per 32 dims (sQi, rows interleaved so the 4 head groups of one read hit distinct banks) + fp32 scales (sQs);
+    // sQ then only holds the 64 fp16 rope dims (pitch QRP). !QI8: sQ holds the whole fp16 row (pitch QP).
+    constexpr int QRP = 72, QIP = 132;  // QIP: int8 row pitch in dwords (528 B)
+    __shared__ __align__(16) _Float16 sQ[QI8 ? 16 * QRP : 16 * QP];
+    __shared__ __align__(16) uint32_t sQi[QI8 ? 2 * 16 * QIP : 4];  // [term hi, lo][16 rows][QIP]
+    __shared__ float sQs[QI8 ? 16 * 16 : 1];
+    __shared__ float sKs[64];
+    __shared__ __align__(16) _Float16 sP_own[QI8 ? 8 : 16 * PP];
+    // QI8: sQi is dead after phase 1 (which ends on a barrier), so sP lives in it: keeps LDS under 32 KB, 2 blocks per CU
+    _Float16* const sP = QI8 ? reinterpret_cast<_Float16*>(sQi) : sP_own;
     __shared__ __align__(16) _Float16 sKV[64 * KVP];  // sK[64 keys][KVP] (phase 1), sVt[64 cols][KVP] (phase 2), fp16 after dequant
     __shared__ int s_slot[64];
     __shared__ uint8_t s_valid[64];
     __shared__ float s_m[16][8], s_l[16][8];
 
-    {
+    if constexpr (QI8) {
+        // 16 heads x 18 blocks of 32 dims: blocks 0..15 (latent) -> int8 with scale absmax/127, blocks 16..17 (rope) -> fp16 as is
+        const _Float16* qsrc = reinterpret_cast<const _Float16*>(qa) + ((size_t)t * NH + h0) * MLA_ROW;
+        for (int u = tid; u < 16 * 18; u += 256) {
+            const int h = u / 18, bk = u % 18;
+            const uint4* src = reinterpret_cast<const uint4*>(qsrc + (size_t)h * MLA_ROW + bk * 32);
+            uint4 v[4] = {src[0], src[1], src[2], src[3]};
+            if (bk >= 16) {
+                uint4* dst = reinterpret_cast<uint4*>(&sQ[h * QRP + (bk - 16) * 32]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) dst[i] = v[i];
+            } else {
+                const _Float16* f = reinterpret_cast<const _Float16*>(v);
+                float am = 0.f;
+#pragma unroll
+                for (int i = 0; i < 32; ++i) am = fmaxf(am, fabsf((float)f[i]));
+                const float inv = am > 0.f ? 127.0f / am : 0.f;
+                // two terms: x*inv = hi + lo/254 with |lo| <= 127, ~15 bits relative to the block absmax
+                uint32_t wd[8], wl[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    uint32_t x = 0, y = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float v = (float)f[4 * i + j] * inv;
+                        const int hi = __float2int_rn(v);
+                        const int lo = __float2int_rn((v - (float)hi) * 254.0f);
+                        x |= ((uint32_t)(hi & 0xFF)) << (8 * j);
+                        y |= ((uint32_t)(lo & 0xFF)) << (8 * j);
+                    }
+                    wd[i] = x;
+                    wl[i] = y;
+                }
+                const int row = (h & 3) * 4 + (h >> 2);  // interleaved: heads 4g+i of one read land in consecutive rows
+                uint4* dst = reinterpret_cast<uint4*>(&sQi[row * QIP + bk * 8]);
+                dst[0] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
+                dst[1] = make_uint4(wd[4], wd[5], wd[6], wd[7]);
+                uint4* dsl = reinterpret_cast<uint4*>(&sQi[(16 + row) * QIP + bk * 8]);
+                dsl[0] = make_uint4(wl[0], wl[1], wl[2], wl[3]);
+                dsl[1] = make_uint4(wl[4], wl[5], wl[6], wl[7]);
+                sQs[h * 16 + bk] = am * (1.0f / 127.0f);
+            }
+        }
+    } else {
         const _Float16* qsrc = reinterpret_cast<const _Float16*>(qa) + ((size_t)t * NH + h0) * MLA_ROW;
         for (int idx = tid; idx < 16 * (MLA_ROW / 8); idx += 256) {
             const int r = idx / (MLA_ROW / 8), c = (idx % (MLA_ROW / 8)) * 8;
@@ -1018,7 +1073,12 @@ __global__ void __launch_bounds__(256, 2) k_attend_q8_w8(const __half* __restric
             uint4 nu0, nu1;
             _Float16 nsg;
             load_k(d0 + 64 < MLA_ROW ? d0 + 64 : d0, nu0, nu1, nsg);  // the last round reloads its own chunk (cached, unused)
-            if (d0 < 512) {
+            if (QI8 && d0 < 512) {
+                // raw int8 rows (pitch 80 B: 8 keys of one read hit 8 distinct bank groups) + the chunk's key scale
+                const int k = tid >> 2, b16 = (tid & 3) * 16;
+                *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(sKV) + k * 80 + b16) = cu0;
+                if (b16 == 0) sKs[k] = (float)csg;
+            } else if (d0 < 512) {
                 const int k = tid >> 2, b16 = (tid & 3) * 16;
                 const hv2 sc2 = {csg, csg};
                 hv2 hv[8];
@@ -1038,18 +1098,46 @@ __global__ void __launch_bounds__(256, 2) k_attend_q8_w8(const __half* __restric
             cu1 = nu1;
             csg = nsg;
             lds_barrier();
-            const uint32_t* kp = reinterpret_cast<const uint32_t*>(&sKV[k_idx * KVP]);
-            const uint32_t* qp0 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 0) * QP + d0]);
-            const uint32_t* qp1 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 1) * QP + d0]);
-            const uint32_t* qp2 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 2) * QP + d0]);
-            const uint32_t* qp3 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 3) * QP + d0]);
+            if (QI8 && d0 < 512) {
+                const uint4* kq = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(sKV) + k_idx * 80);
+                const uint4 k0 = kq[0], k1 = kq[1], k2 = kq[2], k3 = kq[3];
+                const float ks = sKs[k_idx];
+                const int g2 = (d0 >> 5);  // first 32-dim block of this chunk
+#pragma unroll
+                for (int hi = 0; hi < 4; ++hi) {
+                    const int h = h_base + hi;
+                    const uint4* qq = reinterpret_cast<const uint4*>(&sQi[(hi * 4 + hg) * QIP + (d0 >> 2)]);
+                    const uint4 q0 = qq[0], q1 = qq[1], q2 = qq[2], q3 = qq[3];
+                    int ia = 0, ib = 0;
+                    ia = sdot4_i32((int)q0.x, (int)k0.x, ia); ia = sdot4_i32((int)q0.y, (int)k0.y, ia); ia = sdot4_i32((int)q0.z, (int)k0.z, ia); ia = sdot4_i32((int)q0.w, (int)k0.w, ia);
+                    ia = sdot4_i32((int)q1.x, (int)k1.x, ia); ia = sdot4_i32((int)q1.y, (int)k1.y, ia); ia = sdot4_i32((int)q1.z, (int)k1.z, ia); ia = sdot4_i32((int)q1.w, (int)k1.w, ia);
+                    ib = sdot4_i32((int)q2.x, (int)k2.x, ib); ib = sdot4_i32((int)q2.y, (int)k2.y, ib); ib = sdot4_i32((int)q2.z, (int)k2.z, ib); ib = sdot4_i32((int)q2.w, (int)k2.w, ib);
+                    ib = sdot4_i32((int)q3.x, (int)k3.x, ib); ib = sdot4_i32((int)q3.y, (int)k3.y, ib); ib = sdot4_i32((int)q3.z, (int)k3.z, ib); ib = sdot4_i32((int)q3.w, (int)k3.w, ib);
+                    const uint4* ql = reinterpret_cast<const uint4*>(&sQi[(16 + hi * 4 + hg) * QIP + (d0 >> 2)]);
+                    const uint4 l0 = ql[0], l1 = ql[1], l2 = ql[2], l3 = ql[3];
+                    int la = 0, lb = 0;
+                    la = sdot4_i32((int)l0.x, (int)k0.x, la); la = sdot4_i32((int)l0.y, (int)k0.y, la); la = sdot4_i32((int)l0.z, (int)k0.z, la); la = sdot4_i32((int)l0.w, (int)k0.w, la);
+                    la = sdot4_i32((int)l1.x, (int)k1.x, la); la = sdot4_i32((int)l1.y, (int)k1.y, la); la = sdot4_i32((int)l1.z, (int)k1.z, la); la = sdot4_i32((int)l1.w, (int)k1.w, la);
+                    lb = sdot4_i32((int)l2.x, (int)k2.x, lb); lb = sdot4_i32((int)l2.y, (int)k2.y, lb); lb = sdot4_i32((int)l2.z, (int)k2.z, lb); lb = sdot4_i32((int)l2.w, (int)k2.w, lb);
+                    lb = sdot4_i32((int)l3.x, (int)k3.x, lb); lb = sdot4_i32((int)l3.y, (int)k3.y, lb); lb = sdot4_i32((int)l3.z, (int)k3.z, lb); lb = sdot4_i32((int)l3.w, (int)k3.w, lb);
+                    const float fa = fmaf((float)la, 1.0f / 254.0f, (float)ia), fb = fmaf((float)lb, 1.0f / 254.0f, (float)ib);
+                    sc[hi] = fmaf(ks, fmaf(sQs[h * 16 + g2], fa, sQs[h * 16 + g2 + 1] * fb), sc[hi]);
+                }
+            } else {
+                const int qpitch = QI8 ? QRP : QP, qoff = QI8 ? d0 - 512 : d0;
+                const uint32_t* kp = reinterpret_cast<const uint32_t*>(&sKV[k_idx * KVP]);
+                const uint32_t* qp0 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 0) * qpitch + qoff]);
+                const uint32_t* qp1 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 1) * qpitch + qoff]);
+                const uint32_t* qp2 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 2) * qpitch + qoff]);
+                const uint32_t* qp3 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 3) * qpitch + qoff]);
 #pragma unroll 8
-            for (int d2 = 0; d2 < 32; ++d2) {
-                const uint32_t b = kp[d2];
-                sc[0] = h2_dot_f32(qp0[d2], b, sc[0]);
-                sc[1] = h2_dot_f32(qp1[d2], b, sc[1]);
-                sc[2] = h2_dot_f32(qp2[d2], b, sc[2]);
-                sc[3] = h2_dot_f32(qp3[d2], b, sc[3]);
+                for (int d2 = 0; d2 < 32; ++d2) {
+                    const uint32_t b = kp[d2];
+                    sc[0] = h2_dot_f32(qp0[d2], b, sc[0]);
+                    sc[1] = h2_dot_f32(qp1[d2], b, sc[1]);
+                    sc[2] = h2_dot_f32(qp2[d2], b, sc[2]);
+                    sc[3] = h2_dot_f32(qp3[d2], b, sc[3]);
+                }
             }
             lds_barrier();
         }
@@ -2757,8 +2845,20 @@ void mla_attend(hipStream_t s, const __half* qa, const __half* cache, const floa
     // per head). HY4_Q8_ATT_SIMPLE=1 forces the old scalar kernel for A/B and rollback.
     static const int q8_att_simple = getenv("HY4_Q8_ATT_SIMPLE") ? atoi(getenv("HY4_Q8_ATT_SIMPLE")) : 0;
     static const int q8_att_w8 = getenv("HY4_Q8_ATT_W8") ? atoi(getenv("HY4_Q8_ATT_W8")) : 1;  // 0: the 128-thread kernel
+    static const int q8_att_qi8 = getenv("HY4_Q8_ATT_QI8") ? atoi(getenv("HY4_Q8_ATT_QI8")) : 1;  // 0: fp16 Q (K dequantized to fp16)
     if (a.kv_q8 && !q8_att_simple && q8_att_w8) {
-        hipLaunchKernelGGL(k_attend_q8_w8, dim3(a.NH / 16, S, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        // Small grids (decode, M=1: 36-64 blocks) take the 1-wave/SIMD build (no spills); larger grids (verify) the
+        // 2-wave build. Same source and arithmetic order, so results are bitwise equal (att_bench checks M=1 vs M=8 rows).
+        static const int n_cu = [] { int d = 0, n = 60; (void)hipGetDevice(&d); (void)hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, d); return n; }();
+        const bool occ1 = (a.NH / 16) * S * a.M <= 2 * n_cu;  // measured: 64 blocks (sparse M=1) still faster at 1 wave/SIMD
+        const dim3 g(a.NH / 16, S, a.M);
+        if (q8_att_qi8) {
+            if (occ1) hipLaunchKernelGGL((k_attend_q8_w8<true, 1>), g, dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+            else hipLaunchKernelGGL((k_attend_q8_w8<true, 2>), g, dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        } else {
+            if (occ1) hipLaunchKernelGGL((k_attend_q8_w8<false, 1>), g, dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+            else hipLaunchKernelGGL((k_attend_q8_w8<false, 2>), g, dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        }
         if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
         return;
     }
