@@ -274,11 +274,19 @@ struct LinMulti {
 #include "sk_dp4a_cuda.hip.h"
 namespace hy4 {
 #endif
+#if !HY4_CUDA
+}  // namespace hy4
+#include "sk_gemv_i8.h"
+namespace hy4 {
+#endif
 
 // production decode entry: S_K weights, 1 <= M <= 16 (K % 256 == 0, X 16-byte aligned)
 inline void linear_h_gemv(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
 #if HY4_CUDA
     if (skd::linear_h_gemv_dp4a(s, fmt, W, N, K, X, Y, M)) return;
+#endif
+#if !HY4_CUDA
+    if (skd::gi8::linear_h_gemv_i8(s, fmt, W, N, K, X, Y, M)) return;
 #endif
     switch (fmt) {
         case FMT_S1_25: skd::gemv_by_m<FMT_S1_25>(s, W, N, K, X, Y, M); break;
@@ -410,6 +418,9 @@ __device__ __forceinline__ uint32_t byte_at4(const uint32_t (&w)[4], int o) {
 inline void linear_h_multi(hipStream_t s, const LinMulti& d, const __half* X, int M) {
 #if HY4_CUDA
     if (skd::linear_h_multi_dp4a(s, d, X, M)) return;
+#endif
+#if !HY4_CUDA
+    if (skd::gi8::linear_h_multi_i8(s, d, X, M)) return;
 #endif
     switch (d.fmt) {
         case FMT_S1_25: skd::multi_by_m<FMT_S1_25>(s, d, X, M); break;
