@@ -23,6 +23,12 @@
 #include "hy4_vision.hip.h"  // HY4-VISION hook: image rows + 3D rope (all hooks below are no-ops while Runner::vis is null)
 #include "mla_attn.hip.h"
 #include "skhy4.hip.h"
+#if !HY4_CUDA && HY4_HIP_PEERS
+#define HY4_MBOX 1
+#include "hy4_peer_mbox.hip.h"
+#else
+#define HY4_MBOX 0
+#endif
 #ifdef STRATA_HY4_DISTRIBUTED
 #include "hy4_remote_experts.hip.h"
 #endif
@@ -1083,8 +1089,17 @@ public:
         __half* h_z = nullptr;
         int32_t* h_idx = nullptr;
         float *h_w = nullptr, *h_zout = nullptr;
+        // decode hand-off through host memory (hy4_peer_mbox.hip.h): the channel, GPU 0's counters [send, recv], the peer's
+        // counters [recv, send, ticket]
+        char* mb = nullptr;
+        int64_t* mb_ctr0 = nullptr;
+        int64_t* mb_ctrp = nullptr;
     };
     std::vector<PeerRun> peer_runs;
+    bool mbox_on = false;
+    unsigned* mb_ticket0 = nullptr;  // on GPU 0
+    // decode / verify graphs (T <= 16) on a multi-GPU split hand off through the host mailboxes (HY4_PEER_HOSTFLAG, default on)
+    bool mb_use(int T) const { return HY4_MBOX && mbox_on && T <= 16 && !hyb && !peer_runs.empty(); }
     void destroy_peer_runs() {
 #if HY4_CUDA || HY4_HIP_PEERS
         for (auto& pr : peer_runs) {
@@ -1094,6 +1109,8 @@ public:
             for (auto& e : pr.ev_cps) if (e) { (void)hipEventDestroy(e); e = nullptr; }
             if (pr.st0) { (void)hipStreamDestroy(pr.st0); pr.st0 = nullptr; }
             if (pr.d_zpeer0) { (void)hipFree(pr.d_zpeer0); pr.d_zpeer0 = nullptr; }
+            if (pr.mb) { (void)hipHostFree(pr.mb); pr.mb = nullptr; }
+            if (pr.mb_ctr0) { (void)hipFree(pr.mb_ctr0); pr.mb_ctr0 = nullptr; }
             if (pr.h_z) { (void)hipHostFree(pr.h_z); pr.h_z = nullptr; }
             if (pr.h_idx) { (void)hipHostFree(pr.h_idx); pr.h_idx = nullptr; }
             if (pr.h_w) { (void)hipHostFree(pr.h_w); pr.h_w = nullptr; }
@@ -1110,6 +1127,7 @@ public:
             if (pr.zout) { (void)hipFree(pr.zout); pr.zout = nullptr; }
             if (pr.zout_h) { (void)hipFree(pr.zout_h); pr.zout_h = nullptr; }
             if (pr.moe_ws) { (void)hipFree(pr.moe_ws); pr.moe_ws = nullptr; }
+            if (pr.mb_ctrp) { (void)hipFree(pr.mb_ctrp); pr.mb_ctrp = nullptr; }
         }
         if (!peer_runs.empty()) HCK(hipSetDevice(g.primary_gpu));
         peer_runs.clear();
@@ -1675,8 +1693,26 @@ public:
                 HCK(hipMalloc((void**)&pr.zout, (size_t)Tc * 1536 * 4));
                 HCK(hipMalloc((void**)&pr.zout_h, (size_t)Tc * 1536 * 2));
                 HCK(hipMalloc(&pr.moe_ws, moe_ws_bytes(Tc)));
+#if HY4_MBOX
+                HCK(hipMalloc((void**)&pr.mb_ctrp, 256));
+                HCK(hipMemset(pr.mb_ctrp, 0, 256));
+#endif
                 HCK(hipSetDevice(g.primary_gpu));
+#if HY4_MBOX
+                HCK(hipHostMalloc((void**)&pr.mb, mbox::MB_BYTES, hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent));
+                std::memset(pr.mb, 0, mbox::MB_BYTES);
+                HCK(hipMalloc((void**)&pr.mb_ctr0, 256));
+                HCK(hipMemset(pr.mb_ctr0, 0, 256));
+#endif
             }
+#if HY4_MBOX
+            mbox_on = !peer_runs.empty() && (!getenv("HY4_PEER_HOSTFLAG") || atoi(getenv("HY4_PEER_HOSTFLAG")) != 0);
+            if (mbox_on) {
+                HCK(hipMalloc((void**)&mb_ticket0, 256));
+                HCK(hipMemset(mb_ticket0, 0, 256));
+                HCK(hipDeviceSynchronize());
+            }
+#endif
             if (!peer_runs.empty()) {
                 skd::moe_has_cpu() = 1;  // zero w.y on every GPU so partial sums add cleanly
                 fprintf(stderr, "[runner] multi-GPU expert-parallel active across %zu GPUs (p2p=%d/%zu, bounce=%zu)\n",
@@ -3148,6 +3184,20 @@ public:
         if (remote_experts) reduce_remote_experts(il, T);
 #endif
         const std::string pm = L(il) + ".mlp";
+#if HY4_MBOX
+        if (mb_use(T)) {
+            mbox::MbRecv m{};
+            int np = 0;
+            for (const auto& pr : peer_runs)
+                if (pr.has_layer[il - 1]) { m.base[np] = pr.mb; m.rctr[np] = pr.mb_ctr0 + 1; ++np; }
+            m.ticket = mb_ticket0;
+            if (np > 0) hipLaunchKernelGGL(mbox::k_mb_recv_add_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, m, np, z_h, nz);
+            else hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz);
+            lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);
+            hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3_dec, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps);
+            return;
+        }
+#endif
         // the peers' sums and the fp16 copy in one launch (HY4_PEER_ADD1=0: one k_add_inplace per peer, then k_f2h)
         static const bool add1 = !getenv("HY4_PEER_ADD1") || atoi(getenv("HY4_PEER_ADD1")) != 0;
         PeerSums ps{};
@@ -3181,6 +3231,15 @@ public:
         else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
         lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
         hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);
+#if HY4_MBOX
+        if (mb_use(T)) {
+            mbox::MbSend a{};
+            int np = 0;
+            for (const auto& pr : peer_runs)
+                if (pr.has_layer[il - 1]) { a.base[np] = pr.mb; a.ctr[np] = pr.mb_ctr0; ++np; }
+            if (np > 0) hipLaunchKernelGGL(mbox::k_mb_send_in, dim3(np), dim3(256), 0, st, a, (const __half*)z_h, (const int32_t*)moe_idx, (const float*)moe_w, T);
+        }
+#endif
     }
     void cg_emit_layer_gpuexp_mgpu(int il, int T) {
         const size_t nz = (size_t)T * 1536;
@@ -3272,7 +3331,17 @@ public:
                 hipGraphExec_t ex = nullptr;
                 hipError_t ce = hipStreamBeginCapture(pr.st, hipStreamCaptureModeThreadLocal);
                 if (ce != hipSuccess) { (void)hipGetLastError(); cg_cap_oom = true; return nullptr; }
+#if HY4_MBOX
+                const bool mb = mb_use(T);
+                if (mb) {
+                    const int nu = T * 200;  // 16-byte units of z + idx + w
+                    hipLaunchKernelGGL(mbox::k_mb_recv_in, dim3((nu + 255) / 256), dim3(256), 0, pr.st, pr.mb, pr.mb_ctrp, pr.z_h, pr.idx, pr.w, T);
+                }
+#endif
                 moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h, pr.idx, pr.w, pr.zout, T, pr.moe_ws);
+#if HY4_MBOX
+                if (mb) hipLaunchKernelGGL(mbox::k_mb_send_out, dim3(1), dim3(256), 0, pr.st, pr.mb, pr.mb_ctrp, (const float*)pr.zout, T);
+#endif
                 ce = hipStreamEndCapture(pr.st, &gr);
                 if (ce != hipSuccess || !gr) { (void)hipGetLastError(); if (gr) (void)hipGraphDestroy(gr); cg_cap_oom = true; return nullptr; }
                 ce = hipGraphInstantiate(&ex, gr, nullptr, nullptr, 0);
@@ -3420,6 +3489,20 @@ public:
                     remote_experts->submit(il, T, z_h, moe_idx, moe_w, st);
                     HCK(hipGraphLaunch(ent->g_gpuexp[il - 1], st));
                     remote_experts->wait();
+                    continue;
+                }
+#endif
+#if HY4_MBOX
+                if (mb_use(T)) {
+                    // the hand-off runs on flags in host memory: only launch the peers' graphs
+                    for (size_t p = 0; p < peer_runs.size(); ++p) {
+                        PeerRun& pr = peer_runs[p];
+                        if (!pr.has_layer[il - 1]) continue;
+                        HCK(hipSetDevice(pr.dev));
+                        HCK(hipGraphLaunch(ent->g_peers[p][il - 1], pr.st));
+                    }
+                    HCK(hipSetDevice(g.primary_gpu));
+                    HCK(hipGraphLaunch(ent->g_gpuexp[il - 1], st));
                     continue;
                 }
 #endif
