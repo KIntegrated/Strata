@@ -26,6 +26,10 @@ int main(int argc, char** argv) {
         // several key tiles per block: Q must survive every tile (a buffer overlaying Q broke exactly these)
         {"SWA  NH64 win512 M=256 (prefill)", 64, MLA_WINDOW, 256, 18800, 1024, 1024, 0},
         {"sparse NH32 list2048 M=64 (prefill)", 32, MLA_LIST, 64, 18800, 32768, 0, 0},
+        // SWA prefill (k_attend_swa_pf, M >= 32): partial windows at the start of the sequence, a window across the ring wrap, a 4096-token chunk
+        {"SWA  NH64 win512 M=256 p0=0 (prefill)", 64, MLA_WINDOW, 256, 0, 1024, 1024, 0},
+        {"SWA  NH64 win512 M=64 p0=300 (prefill)", 64, MLA_WINDOW, 64, 300, 1024, 1024, 0},
+        {"SWA  NH64 win512 M=4096 p0=8192 (prefill)", 64, MLA_WINDOW, 4096, 8192, 4608, 4608, 0},
         {"sparse NH32 causal p0=18800 M=1", 32, MLA_CAUSAL, 1, 18800, 32768, 0, 0},
     };
     hipEvent_t e0, e1; hipEventCreate(&e0); hipEventCreate(&e1);
