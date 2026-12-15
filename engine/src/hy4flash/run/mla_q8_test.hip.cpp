@@ -30,6 +30,9 @@ int main(int argc, char** argv) {
         {"SWA  NH64 win512 M=256 p0=0 (prefill)", 64, MLA_WINDOW, 256, 0, 1024, 1024, 0},
         {"SWA  NH64 win512 M=64 p0=300 (prefill)", 64, MLA_WINDOW, 64, 300, 1024, 1024, 0},
         {"SWA  NH64 win512 M=4096 p0=8192 (prefill)", 64, MLA_WINDOW, 4096, 8192, 4608, 4608, 0},
+        {"sparse NH32 causal p0=0 M=256 (prefill)", 32, MLA_CAUSAL, 256, 0, 32768, 0, 0},
+        {"sparse NH32 causal p0=1000 M=1024 (prefill)", 32, MLA_CAUSAL, 1024, 1000, 32768, 0, 0},
+        {"sparse NH32 list2048 p0=18800 M=4096 (prefill)", 32, MLA_LIST, 4096, 18800, 32768, 0, 0},
         {"sparse NH32 causal p0=18800 M=1", 32, MLA_CAUSAL, 1, 18800, 32768, 0, 0},
     };
     hipEvent_t e0, e1; hipEventCreate(&e0); hipEventCreate(&e1);
