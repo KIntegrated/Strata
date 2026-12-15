@@ -1071,6 +1071,8 @@ public:
         __half* z_h = nullptr;
         int32_t* idx = nullptr;
         float *w = nullptr, *zout = nullptr;
+        __half* zout_h = nullptr;  // on the peer: fp16 copy of zout for the prefill push (z16)
+        bool z16 = false;          // the last peers_launch sent zout as fp16 (d_zpeer0 then holds halves)
         void* moe_ws = nullptr;
         float* d_zpeer0 = nullptr;  // on primary GPU 0
         // Host-pinned bounce buffers (allocated only when !can_p2p so multi-GPU works without PCIe P2P BAR)
@@ -1099,6 +1101,7 @@ public:
             if (pr.idx) { (void)hipFree(pr.idx); pr.idx = nullptr; }
             if (pr.w) { (void)hipFree(pr.w); pr.w = nullptr; }
             if (pr.zout) { (void)hipFree(pr.zout); pr.zout = nullptr; }
+            if (pr.zout_h) { (void)hipFree(pr.zout_h); pr.zout_h = nullptr; }
             if (pr.moe_ws) { (void)hipFree(pr.moe_ws); pr.moe_ws = nullptr; }
         }
         if (!peer_runs.empty()) HCK(hipSetDevice(g.primary_gpu));
@@ -1134,9 +1137,14 @@ public:
         // experts 15 / 42 / 42 ms late); pushed from GPU 0 it takes 2.4 ms. Small batches keep the single-hop pull (lower latency).
         static const int push_min = getenv("HY4_PEER_PUSH_MIN") ? atoi(getenv("HY4_PEER_PUSH_MIN")) : 64;
         const bool push = push_min > 0 && T >= push_min;
+        // The peers' results (fp32 [T][1536], 25 MB per peer at T = 4096) all cross GPU 0's root port: ~14 ms per layer after the
+        // peers finish. With push they are sent as fp16 (half the bytes); GPU 0 adds them into its fp32 sum, which is rounded to fp16
+        // for the up projection anyway. HY4_PEER_Z16=0 keeps fp32.
+        static const int z16_env = getenv("HY4_PEER_Z16") ? atoi(getenv("HY4_PEER_Z16")) : 1;
         for (size_t p = 0; p < peer_runs.size(); ++p) {
             PeerRun& pr = peer_runs[p];
             if (!pr.has_layer[il - 1]) continue;
+            pr.z16 = false;
             if (pr.can_p2p && push && pr.st0) {
                 HCK(hipEventRecord(pr.ev_in, st));
                 HCK(hipStreamWaitEvent(pr.st0, pr.ev_in, 0));
@@ -1147,7 +1155,13 @@ public:
                 HCK(hipSetDevice(pr.dev));
                 HCK(hipStreamWaitEvent(pr.st, pr.ev_cp, 0));
                 moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h, pr.idx, pr.w, pr.zout, T, pr.moe_ws);
-                HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout, pr.dev, nz * 4, pr.st));  // a push from the peer
+                if (z16_env && pr.zout_h) {
+                    hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, pr.st, (const float*)pr.zout, pr.zout_h, nz);
+                    HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout_h, pr.dev, nz * 2, pr.st));  // a push from the peer
+                    pr.z16 = true;
+                } else {
+                    HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout, pr.dev, nz * 4, pr.st));  // a push from the peer
+                }
                 HCK(hipEventRecord(pr.ev_out, pr.st));
                 HCK(hipSetDevice(g.primary_gpu));
                 continue;
@@ -1198,7 +1212,8 @@ public:
             if (!pr.can_p2p) {
                 HCK(hipMemcpyAsync(pr.d_zpeer0, pr.h_zout, nz * 4, hipMemcpyHostToDevice, st));
             }
-            hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)pr.d_zpeer0, nz);
+            if (pr.z16) hipLaunchKernelGGL(k_add_h_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const __half*)pr.d_zpeer0, nz);
+            else hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)pr.d_zpeer0, nz);
         }
 #else
         (void)T;
@@ -1587,6 +1602,7 @@ public:
                 HCK(hipMalloc((void**)&pr.idx, (size_t)Tc * 16 * 4));
                 HCK(hipMalloc((void**)&pr.w, (size_t)Tc * 16 * 4));
                 HCK(hipMalloc((void**)&pr.zout, (size_t)Tc * 1536 * 4));
+                HCK(hipMalloc((void**)&pr.zout_h, (size_t)Tc * 1536 * 2));
                 HCK(hipMalloc(&pr.moe_ws, moe_ws_bytes(Tc)));
                 HCK(hipSetDevice(g.primary_gpu));
             }

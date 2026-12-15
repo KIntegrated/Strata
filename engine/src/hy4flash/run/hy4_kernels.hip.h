@@ -404,6 +404,12 @@ __global__ void k_add_inplace(float* __restrict__ a, const float* __restrict__ b
     if (i < n) a[i] += b[i];
 }
 
+// ---- a += b (b fp16: a peer's MoE partial sum sent at half the PCIe bytes)
+__global__ void k_add_h_inplace(float* __restrict__ a, const __half* __restrict__ b, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] += __half2float(b[i]);
+}
+
 // ---- fused a += b; out_h = half(a) (eliminates a separate k_f2h launch in hybrid MoE)
 __global__ void k_add_f2h(float* __restrict__ a, const float* __restrict__ b, __half* __restrict__ out_h, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
