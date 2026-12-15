@@ -1067,6 +1067,10 @@ public:
         hipEvent_t ev_in = nullptr, ev_out = nullptr;
         hipStream_t st0 = nullptr;  // on the primary GPU: pushes the peer's inputs (peer-side pulls of GPU 0 memory run at ~0.7 GB/s on PCIe)
         hipEvent_t ev_cp = nullptr;  // recorded on st0 after the push
+        static constexpr int NSPLIT_MAX = 4;
+        hipEvent_t ev_cps[NSPLIT_MAX] = {};  // on the primary GPU: token slice s of the input push done (HY4_PEER_SPLIT)
+        hipStream_t st_cp = nullptr;          // on the peer: sends finished token slices back while the next slice computes
+        hipEvent_t ev_hs[NSPLIT_MAX] = {};   // on the peer: slice s fp16 result ready
         ExpertDev* d_experts = nullptr;
         __half* z_h = nullptr;
         int32_t* idx = nullptr;
@@ -1087,6 +1091,7 @@ public:
             HCK(hipSetDevice(g.primary_gpu));
             if (pr.ev_in) { (void)hipEventDestroy(pr.ev_in); pr.ev_in = nullptr; }
             if (pr.ev_cp) { (void)hipEventDestroy(pr.ev_cp); pr.ev_cp = nullptr; }
+            for (auto& e : pr.ev_cps) if (e) { (void)hipEventDestroy(e); e = nullptr; }
             if (pr.st0) { (void)hipStreamDestroy(pr.st0); pr.st0 = nullptr; }
             if (pr.d_zpeer0) { (void)hipFree(pr.d_zpeer0); pr.d_zpeer0 = nullptr; }
             if (pr.h_z) { (void)hipHostFree(pr.h_z); pr.h_z = nullptr; }
@@ -1095,6 +1100,8 @@ public:
             if (pr.h_zout) { (void)hipHostFree(pr.h_zout); pr.h_zout = nullptr; }
             HCK(hipSetDevice(pr.dev));
             if (pr.ev_out) { (void)hipEventDestroy(pr.ev_out); pr.ev_out = nullptr; }
+            for (auto& e : pr.ev_hs) if (e) { (void)hipEventDestroy(e); e = nullptr; }
+            if (pr.st_cp) { (void)hipStreamDestroy(pr.st_cp); pr.st_cp = nullptr; }
             if (pr.st) { (void)hipStreamDestroy(pr.st); pr.st = nullptr; }
             if (pr.d_experts) { (void)hipFree(pr.d_experts); pr.d_experts = nullptr; }
             if (pr.z_h) { (void)hipFree(pr.z_h); pr.z_h = nullptr; }
@@ -1141,6 +1148,65 @@ public:
         // peers finish. With push they are sent as fp16 (half the bytes); GPU 0 adds them into its fp32 sum, which is rounded to fp16
         // for the up projection anyway. HY4_PEER_Z16=0 keeps fp32.
         static const int z16_env = getenv("HY4_PEER_Z16") ? atoi(getenv("HY4_PEER_Z16")) : 1;
+        // Token slices (prefill, push + z16): each peer runs its experts on HY4_PEER_SPLIT token slices; slice s's fp16 result goes
+        // back on the peer's copy stream while slice s+1 computes, and the inputs are pushed slice-major (every peer's slice 0
+        // first) so all peers start early. The experts are per token, so the result is the same as one call over all T tokens.
+        static const int split_env = getenv("HY4_PEER_SPLIT") ? atoi(getenv("HY4_PEER_SPLIT")) : 2;
+        static const int split_min = getenv("HY4_PEER_SPLIT_MIN") ? atoi(getenv("HY4_PEER_SPLIT_MIN")) : 256;  // min tokens per slice
+        const int ns = std::max(1, std::min({split_env, (int)PeerRun::NSPLIT_MAX, T / std::max(1, split_min)}));
+        bool split_ok = push && z16_env && ns > 1;
+        for (auto& pr : peer_runs)
+            if (pr.has_layer[il - 1] && !(pr.can_p2p && pr.st0 && pr.st_cp && pr.zout_h)) split_ok = false;
+        if (split_ok) {
+            hipStream_t ps = nullptr;  // one push stream: slice-major order across the peers
+            hipEvent_t ev0 = nullptr;
+            for (auto& pr : peer_runs)
+                if (pr.has_layer[il - 1]) { ps = pr.st0; ev0 = pr.ev_in; break; }
+            if (!ps) return;
+            HCK(hipEventRecord(ev0, st));
+            HCK(hipStreamWaitEvent(ps, ev0, 0));
+            // HY4_PEER_SPLIT_F: share of the tokens in slice 0 (default 1/ns); the rest is split evenly. A larger first slice leaves
+            // less result transfer exposed after the last slice.
+            static const double f0_env = getenv("HY4_PEER_SPLIT_F") ? atof(getenv("HY4_PEER_SPLIT_F")) : 0.0;
+            const double f0 = (f0_env > 0.0 && f0_env < 1.0) ? f0_env : 1.0 / ns;
+            auto t_at = [&](int k) {
+                if (k <= 0) return 0;
+                if (k >= ns) return T;
+                const int a0 = ((int)(T * f0) + 31) / 32 * 32;
+                return std::min(T, a0 + (int)((int64_t)(T - a0) * (k - 1) / (ns - 1)));
+            };
+            for (int k = 0; k < ns; ++k) {
+                const size_t t0 = (size_t)t_at(k), tn = (size_t)(t_at(k + 1) - t_at(k));
+                for (auto& pr : peer_runs) {
+                    if (!pr.has_layer[il - 1]) continue;
+                    HCK(hipMemcpyPeerAsync(pr.z_h + t0 * 1536, pr.dev, z_h + t0 * 1536, g.primary_gpu, tn * 1536 * 2, ps));
+                    HCK(hipMemcpyPeerAsync(pr.idx + t0 * 16, pr.dev, moe_idx + t0 * 16, g.primary_gpu, tn * 16 * 4, ps));
+                    HCK(hipMemcpyPeerAsync(pr.w + t0 * 16, pr.dev, moe_w + t0 * 16, g.primary_gpu, tn * 16 * 4, ps));
+                    HCK(hipEventRecord(pr.ev_cps[k], ps));
+                }
+            }
+            for (auto& pr : peer_runs) {
+                pr.z16 = false;
+                if (!pr.has_layer[il - 1]) continue;
+                HCK(hipSetDevice(pr.dev));
+                __half* zr = reinterpret_cast<__half*>(pr.d_zpeer0);
+                for (int k = 0; k < ns; ++k) {
+                    const size_t t0 = (size_t)t_at(k), tn = (size_t)(t_at(k + 1) - t_at(k));
+                    const size_t o = t0 * 1536, n = tn * 1536;
+                    HCK(hipStreamWaitEvent(pr.st, pr.ev_cps[k], 0));
+                    moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h + o, pr.idx + t0 * 16, pr.w + t0 * 16,
+                                pr.zout + o, (int)tn, pr.moe_ws);
+                    hipLaunchKernelGGL(k_f2h, dim3((n + 255) / 256), dim3(256), 0, pr.st, (const float*)(pr.zout + o), pr.zout_h + o, n);
+                    HCK(hipEventRecord(pr.ev_hs[k], pr.st));
+                    HCK(hipStreamWaitEvent(pr.st_cp, pr.ev_hs[k], 0));
+                    HCK(hipMemcpyPeerAsync(zr + o, g.primary_gpu, pr.zout_h + o, pr.dev, n * 2, pr.st_cp));  // a push from the peer
+                }
+                HCK(hipEventRecord(pr.ev_out, pr.st_cp));
+                pr.z16 = true;
+                HCK(hipSetDevice(g.primary_gpu));
+            }
+            return;
+        }
         for (size_t p = 0; p < peer_runs.size(); ++p) {
             PeerRun& pr = peer_runs[p];
             if (!pr.has_layer[il - 1]) continue;
@@ -1575,6 +1641,7 @@ public:
                 if (pr.can_p2p) {
                     HCK(hipStreamCreateWithFlags(&pr.st0, hipStreamNonBlocking));
                     HCK(hipEventCreateWithFlags(&pr.ev_cp, hipEventDisableTiming));
+                    for (auto& e : pr.ev_cps) HCK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
                 }
                 if (!pr.can_p2p) {
                     HCK(hipHostMalloc((void**)&pr.h_z, (size_t)Tc * 1536 * 2, hipHostMallocPortable));
@@ -1585,6 +1652,10 @@ public:
                 HCK(hipSetDevice(pr.dev));
                 HCK(hipStreamCreate(&pr.st));
                 HCK(hipEventCreateWithFlags(&pr.ev_out, hipEventDisableTiming));
+                if (pr.can_p2p) {
+                    HCK(hipStreamCreateWithFlags(&pr.st_cp, hipStreamNonBlocking));
+                    for (auto& e : pr.ev_hs) HCK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+                }
                 std::vector<ExpertDev> ph(41 * 512);
                 std::memset(pr.has_layer, 0, sizeof(pr.has_layer));
                 for (int i = 0; i < 41 * 512; ++i) {
