@@ -303,9 +303,19 @@ __device__ __forceinline__ float row_raw_dot(const RowRaw<FMT>& r, const uint4* 
 #pragma unroll
     for (int s = 0; s < 6; ++s) {
         const float eff = h2f_bits((uint16_t)r.d[s]) * ((float)r.ub[s] * (1.0f / 255.0f));
-        uint32_t q[8], wp[4];
-        q_from_raw<FMT>(r.a[s], r.b[s], q);
-        w_from_q<FMT>(q, wp);
+        uint32_t wp[4];
+#if !HY4_CUDA
+        if constexpr (fast_pat_fmt<FMT>()) {
+            uint32_t pat[4];
+            pat_from_raw<FMT>(r.a[s], r.b[s], pat);
+            w_from_pat<FMT>(pat, wp);
+        } else
+#endif
+        {
+            uint32_t q[8];
+            q_from_raw<FMT>(r.a[s], r.b[s], q);
+            w_from_q<FMT>(q, wp);
+        }
         const uint4 xv = xs[s * 32 + lane];
         float p = dot2f(wp[0], xv.x, 0.f);
         p = dot2f(wp[1], xv.y, p);

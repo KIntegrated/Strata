@@ -63,6 +63,33 @@ __device__ __forceinline__ void decode_q8(const uint8_t* pl, int u, uint32_t (&q
 }
 
 // half2 weights (q-H pairs) from integer q (S2..S8)
+#ifndef HY4_FAST_PAT
+#define HY4_FAST_PAT 1
+#endif
+// fp16 bit patterns 0x6400 | q of the 8 weights of a lane, as pairs (q[2i] low, q[2i+1] high), straight from the raw words (S4/S5/S6):
+// even / odd weights masked into bytes once, then one byte permute per pair - the same patterns as q_from_raw + the shift/or merge.
+template <int FMT> constexpr bool fast_pat_fmt() { return HY4_FAST_PAT && (FMT == FMT_S4 || FMT == FMT_S5 || FMT == FMT_S6); }
+template <int FMT>
+__device__ __forceinline__ void pat_from_raw(uint32_t a, uint32_t b, uint32_t (&pat)[4]) {
+    uint32_t x = a & 0x0F0F0F0Fu, y = (a >> 4) & 0x0F0F0F0Fu;  // byte j: weight 2j (x) / 2j + 1 (y), low 4 bits
+    if constexpr (FMT == FMT_S5) {
+        x |= ((b & 0x01u) << 4) | ((b & 0x04u) << 10) | ((b & 0x10u) << 16) | ((b & 0x40u) << 22);
+        y |= ((b & 0x02u) << 3) | ((b & 0x08u) << 9) | ((b & 0x20u) << 15) | ((b & 0x80u) << 21);
+    } else if constexpr (FMT == FMT_S6) {
+        x |= ((b & 0x0003u) << 4) | ((b & 0x0030u) << 8) | ((b & 0x0300u) << 12) | ((b & 0x3000u) << 16);
+        y |= ((b & 0x000Cu) << 2) | ((b & 0x00C0u) << 6) | ((b & 0x0C00u) << 10) | ((b & 0xC000u) << 14);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) pat[i] = 0x64006400u | __builtin_amdgcn_perm(y, x, (uint32_t)i | 0x0C00u | ((uint32_t)(4 + i) << 16) | 0x0C000000u);
+}
+template <int FMT>
+__device__ __forceinline__ void w_from_pat(const uint32_t (&pat)[4], uint32_t (&wp)[4]) {
+    const uint32_t mag = h2_splat(1024.0f);
+    const uint32_t hh = h2_splat(sk_half<FMT>());
+#pragma unroll
+    for (int i = 0; i < 4; ++i) wp[i] = h2_sub(h2_sub(pat[i], mag), hh);
+}
+
 template <int FMT>
 __device__ __forceinline__ void w_from_q(const uint32_t (&q)[8], uint32_t (&wp)[4]) {
     const uint32_t mag = h2_splat(FMT == FMT_S8 ? 1152.0f : 1024.0f);
@@ -105,6 +132,15 @@ __device__ __forceinline__ void decode_w8(const uint8_t* pl, int u, uint32_t (&w
         }
         return;
     }
+#if !HY4_CUDA
+    if constexpr (fast_pat_fmt<FMT>()) {
+        uint32_t ra, rb, pat[4];
+        load_q_raw<FMT>(pl, u, ra, rb);
+        pat_from_raw<FMT>(ra, rb, pat);
+        w_from_pat<FMT>(pat, wp);
+        return;
+    }
+#endif
     decode_q8<FMT>(pl, u, q);
     const uint32_t mag = h2_splat(FMT == FMT_S8 ? 1152.0f : 1024.0f);
     const uint32_t hh = h2_splat(sk_half<FMT>());

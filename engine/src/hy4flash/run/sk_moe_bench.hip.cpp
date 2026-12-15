@@ -71,6 +71,14 @@ int main(int argc, char** argv) {
         for (int c = 0; c < 16; ++c)
             if (codes[a][c]) printf(" (%d,%d)x%d", a, c, codes[a][c]);
     printf("\n");
+    // the engine's format masks (hy4_graph.hip.h): they select the format-restricted decode kernels (k_moe_*_dec1_wl3)
+    {
+        int gm = 0, dm = 0;
+        for (int a = 0; a < 16; ++a)
+            for (int c = 0; c < 16; ++c)
+                if (codes[a][c]) { gm |= 1 << a; dm |= 1 << c; }
+        if (!getenv("MOEB_NO_MASK")) { hy4::skd::moe_gu_fmt_mask() = gm; hy4::skd::moe_dn_fmt_mask() = dm; }
+    }
     ExpertDev* d_tab;
     CK(hipMalloc(&d_tab, sizeof(ExpertDev) * 512));
     CK(hipMemcpy(d_tab, tab.data(), sizeof(ExpertDev) * 512, hipMemcpyHostToDevice));
