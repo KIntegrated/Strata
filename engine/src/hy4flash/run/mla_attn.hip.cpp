@@ -2366,6 +2366,118 @@ __global__ void __launch_bounds__(256) k_head_gemm_rdna2(const void* __restrict_
         }
     }
 }
+
+// Wave64 (gfx906) version of k_head_gemm_rdna2 for prefill-sized M: 128 tokens x 128 outputs per block, BK = 32, 8x8 outputs per thread.
+// The 64x64 kernel is LDS-issue bound (8 ds_read_b32 per 16 fdot2 = 2 B of LDS per fdot2, ~5 TF); here a thread reads 8 + 8 b32 per
+// 64 fdot2 (1 B). Rows of a thread are ty + 16 i (A) and tx + 16 j (B) with a 36-half (72 B) row pitch: 4 consecutive rows per
+// wave (A) and 16 (B) hit distinct banks. Every output sums the same fdot2 terms in the same k order as k_head_gemm_rdna2: bitwise equal.
+template <int MODE>
+__global__ void __launch_bounds__(256, 2) k_head_gemm_t128(const void* __restrict__ A_, const __half* __restrict__ Bw, const float* __restrict__ gate, __half* __restrict__ out, int M, int NH, int p0,
+                                                           float theta) {
+    constexpr int K = MODE == 0 ? MLA_NOPE : MLA_KV_LORA;
+    constexpr int N = MODE == 0 ? MLA_KV_LORA : MLA_VHEAD;
+    constexpr int LD = 36;
+    __shared__ __align__(16) _Float16 sA[128 * LD];
+    __shared__ __align__(16) _Float16 sB[128 * LD];
+    // grid (N/128 * NH, M/128): resident blocks share a token tile across heads (a token's heads are one 64 KB span); with the head
+    // as the slow axis they covered ~30 token tiles of one head, rows 64 KB apart over ~240 MB, and M = 4096 ran 1.7x slower (TLB)
+    constexpr int NT = N / 128;
+    const int h = blockIdx.x / NT, t0 = blockIdx.y * 128, n0 = (blockIdx.x % NT) * 128;
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4, tx = tid & 15;
+    const _Float16* B = reinterpret_cast<const _Float16*>(Bw) + ((size_t)h * N + n0) * K;
+    float acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {  // sB[128][32]: 512 uint4
+            const int idx = tid + l * 256, r = idx >> 2, c8 = (idx & 3) * 8;
+            const uint4 v = *reinterpret_cast<const uint4*>(B + (size_t)r * K + k0 + c8);
+            uint2* d = reinterpret_cast<uint2*>(&sB[r * LD + c8]);
+            d[0] = make_uint2(v.x, v.y); d[1] = make_uint2(v.z, v.w);
+        }
+        if constexpr (MODE == 0) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {  // sA[128][32] from fp32: 1024 float4
+                const int idx = tid + l * 256, r = idx >> 3, c4 = (idx & 7) * 4;
+                const int t = min(t0 + r, M - 1);
+                const float4 v = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(A_) + ((size_t)t * NH + h) * MLA_QHEAD + k0 + c4);
+                _Float16* d = &sA[r * LD + c4];
+                d[0] = (_Float16)v.x; d[1] = (_Float16)v.y; d[2] = (_Float16)v.z; d[3] = (_Float16)v.w;
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int idx = tid + l * 256, r = idx >> 2, c8 = (idx & 3) * 8;
+                const int t = min(t0 + r, M - 1);
+                const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(A_) + ((size_t)t * NH + h) * MLA_KV_LORA + k0 + c8);
+                uint2* d = reinterpret_cast<uint2*>(&sA[r * LD + c8]);
+                d[0] = make_uint2(v.x, v.y); d[1] = make_uint2(v.z, v.w);
+            }
+        }
+        __syncthreads();
+        // b32 operand reads; unroll 2 is spill-free (4 and 8 spilled 24-72 B/lane at the 128-VGPR cap and ran 8-24% slower)
+#ifndef HY4_HG_KU
+#define HY4_HG_KU 2
+#endif
+#pragma unroll HY4_HG_KU
+        for (int kk = 0; kk < 16; ++kk) {
+            uint32_t a[8], b[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] = reinterpret_cast<const uint32_t*>(&sA[(ty + 16 * i) * LD])[kk];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) b[j] = reinterpret_cast<const uint32_t*>(&sB[(tx + 16 * j) * LD])[kk];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = h2_dot_f32(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = t0 + ty + 16 * i;
+        if (t >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = n0 + tx + 16 * j;
+            float v = acc[i][j];
+            if constexpr (MODE == 0) {
+                out[((size_t)t * NH + h) * MLA_ROW + n] = __float2half(v);
+            } else {
+                const size_t gi = (size_t)t * NH * MLA_VHEAD + (size_t)h * MLA_VHEAD + n;
+                if (gate) v *= 1.0f / (1.0f + expf(-gate[gi]));
+                out[gi] = __float2half(v);
+            }
+        }
+    }
+    if constexpr (MODE == 0) {
+        if (n0 == 0) {
+            const float* q_b = reinterpret_cast<const float*>(A_);
+            for (int idx = tid; idx < 128 * 32; idx += 256) {
+                const int tt = idx / 32, i = idx % 32, t = t0 + tt;
+                if (t >= M) continue;
+                const float* qp = q_b + ((size_t)t * NH + h) * MLA_QHEAD + MLA_NOPE + 2 * i;
+                float o0, o1;
+                rope_pair(qp[0], qp[1], p0 + t, i, theta, o0, o1);
+                *reinterpret_cast<__half2*>(out + ((size_t)t * NH + h) * MLA_ROW + MLA_KV_LORA + 2 * i) = __floats2half2_rn(o0, o1);
+            }
+        }
+    }
+}
+
+// HY4_HG_T128=0 keeps the 64x64 kernel (A/B); the 128 kernel is used from M >= 128 (prefill chunks), never in decode/verify windows.
+static int hg_t128_min_m() {
+    static int v = -2;
+    if (v == -2) {
+        const char* e = getenv("HY4_HG_T128");
+        v = (e && atoi(e) == 0) ? -1 : 128;
+    }
+    return v;
+}
 #endif  // !HY4_CUDA
 
 #if HY4_MMA
@@ -3170,7 +3282,10 @@ void mla_vup(hipStream_t s, const __half* ctx, const __half* wv_b, const float* 
         if (cublas_mla_mode() >= 1 && M >= skd::cublas_pf_min_m() && mla_vup_cublas(s, ctx, wv_b, gate, o, M, NH)) return;
 #else
         if (!HY4_MMA || hy4_is_rdna2()) {
-            hipLaunchKernelGGL(k_head_gemm_rdna2<1>, dim3(MLA_VHEAD / 64, (M + 63) / 64, NH), dim3(256), 0, s, (const void*)ctx, wv_b, gate, o, M, NH, 0, 0.f);
+            if (hg_t128_min_m() > 0 && M >= hg_t128_min_m())
+                hipLaunchKernelGGL(k_head_gemm_t128<1>, dim3(MLA_VHEAD / 128 * NH, (M + 127) / 128), dim3(256), 0, s, (const void*)ctx, wv_b, gate, o, M, NH, 0, 0.f);
+            else
+                hipLaunchKernelGGL(k_head_gemm_rdna2<1>, dim3(MLA_VHEAD / 64, (M + 63) / 64, NH), dim3(256), 0, s, (const void*)ctx, wv_b, gate, o, M, NH, 0, 0.f);
             return;
         }
 #endif
@@ -3191,7 +3306,10 @@ void mla_transpose_wk(hipStream_t s, const __half* wk_b, __half* wk_bt, int NH) 
 void mla_prep_q_t(hipStream_t s, const float* q_b, const __half* wk_bt, __half* qa, int M, int NH, int p0, float theta) {
 #if !HY4_CUDA
     if (!HY4_MMA || hy4_is_rdna2()) {
-        hipLaunchKernelGGL(k_head_gemm_rdna2<0>, dim3(MLA_KV_LORA / 64, (M + 63) / 64, NH), dim3(256), 0, s, (const void*)q_b, wk_bt, (const float*)nullptr, qa, M, NH, p0, theta);
+        if (hg_t128_min_m() > 0 && M >= hg_t128_min_m())
+            hipLaunchKernelGGL(k_head_gemm_t128<0>, dim3(MLA_KV_LORA / 128 * NH, (M + 127) / 128), dim3(256), 0, s, (const void*)q_b, wk_bt, (const float*)nullptr, qa, M, NH, p0, theta);
+        else
+            hipLaunchKernelGGL(k_head_gemm_rdna2<0>, dim3(MLA_KV_LORA / 64, (M + 63) / 64, NH), dim3(256), 0, s, (const void*)q_b, wk_bt, (const float*)nullptr, qa, M, NH, p0, theta);
         return;
     }
 #if HY4_MMA
