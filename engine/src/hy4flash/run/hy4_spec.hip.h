@@ -71,6 +71,10 @@ public:
     std::vector<float> h_vlogits;
     std::vector<SparseDist> node_qdist;
 
+    static bool tlog() {  // HY4_SPEC_TLOG=1: one stderr line per plain / verify step (ms, whether it captured a GPU graph)
+        static const bool on = getenv("HY4_SPEC_TLOG") && atoi(getenv("HY4_SPEC_TLOG")) != 0;
+        return on;
+    }
     Spec(Runner& rr, DFly2& dd, const SpecCfg& c) : r(rr), d(dd), cfg(c), V(rr.c.vocab) {
         for (int b = 0; b < 6; ++b) { cn[b] = 2.0; cy[b] = 2.0 * MID[b]; }
         HCK(hipHostMalloc((void**)&h_arg, 64, hipHostMallocDefault));
@@ -266,6 +270,7 @@ public:
             fwd = a;
             if (a + 2 >= max_ctx) { finish = "length"; break; }
             const double ti0 = now_s();
+            const long cap_i0 = r.cg_n_capture;  // a step that captured a GPU graph is not a timing sample (one-off, 100s of ms)
             int Kd = cfg.K;
             if (a + Kd + 2 >= max_ctx) Kd = max_ctx - a - 3;
             const bool use_plain = plain_left > 0 || Kd < 1 || !d.can_draft(a, Kd);
@@ -274,7 +279,8 @@ public:
                 int nx = 0;
                 if (!plain_step(tok, a, nx, err, samp, rng)) { finish = "error"; break; }
                 const double dt = (now_s() - ti0) * 1000.0;
-                tp = tp > 0 ? 0.8 * tp + 0.2 * dt : dt;
+                if (r.cg_n_capture == cap_i0) tp = tp > 0 ? 0.8 * tp + 0.2 * dt : dt;
+                if (tlog()) fprintf(stderr, "[tlog] a=%d plain %.2f ms%s\n", a, dt, r.cg_n_capture != cap_i0 ? " (capture)" : "");
                 S.t_plain += dt;
                 ++S.plain_iters;
                 fwd = a + 1;
@@ -340,9 +346,11 @@ public:
             if (Kp <= 0) {
                 int nx = 0;
                 const double tq0 = now_s();
+                const long cap_q0 = r.cg_n_capture;
                 if (!plain_step(tok, a, nx, err, samp, rng)) { finish = "error"; break; }
                 const double dtp = (now_s() - tq0) * 1000.0;
-                tp = tp > 0 ? 0.8 * tp + 0.2 * dtp : dtp;
+                if (r.cg_n_capture == cap_q0) tp = tp > 0 ? 0.8 * tp + 0.2 * dtp : dtp;
+                if (tlog()) fprintf(stderr, "[tlog] a=%d plain-after-draft %.2f ms%s\n", a, dtp, r.cg_n_capture != cap_q0 ? " (capture)" : "");
                 S.t_plain += dtp;
                 ++S.plain_after_draft;
                 fwd = a + 1;
@@ -364,6 +372,7 @@ public:
                 r.vcache_frozen = true;
             }
             const double tv0 = now_s();
+            const long cap_v0 = r.cg_n_capture;
             if (!is_branched) {
                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
                 if (!r.forward_chunk(tok.data(), a, T, err, nullptr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
@@ -485,9 +494,12 @@ public:
                 if (cn[b] > 200) { cn[b] *= 0.5; cy[b] *= 0.5; }
             }
             const double alpha = (tv_cnt[T] < 4 || S.spec_iters < 16) ? 0.5 : 0.3;
-            tv[T] = tv[T] > 0 ? (1.0 - alpha) * tv[T] + alpha * tver_ms : tver_ms;
-            tv_step[T] = S.spec_iters;
-            ++tv_cnt[T];
+            if (tlog()) fprintf(stderr, "[tlog] a=%d verify T=%d %.2f ms%s\n", a, T, tver_ms, r.cg_n_capture != cap_v0 ? " (capture)" : "");
+            if (r.cg_n_capture == cap_v0) {
+                tv[T] = tv[T] > 0 ? (1.0 - alpha) * tv[T] + alpha * tver_ms : tver_ms;
+                tv_step[T] = S.spec_iters;
+                ++tv_cnt[T];
+            }
             S.t_verify += tver_ms;
             S.verified_slots += Kp;
             S.accepted += n;

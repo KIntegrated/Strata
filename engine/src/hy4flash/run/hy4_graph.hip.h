@@ -1316,6 +1316,8 @@ public:
     DevStepArgs *h_step = nullptr, *d_step = nullptr;
     int32_t* h_ids = nullptr;  // pinned staging for token ids [<= 16]
     bool cuda_graph_on = false;
+    long cg_n_capture = 0;
+    double cg_t_capture = 0;
     bool capturing = false;
     int cap_score_grid = 0;
 #if HY4_HAS_GRAPHS
@@ -3313,7 +3315,14 @@ public:
         CgEntry* ent = nullptr;
         for (auto& e : cg_cache) if (e.key == key) { ent = &e; break; }
         if (!ent) {
-            if (cg_cache.size() >= 16) {
+            // HY4_CG_CACHE: graph entries kept (default 16, oldest evicted first). HY4_CG_LOG=1: one line per capture.
+            static const size_t cg_max = getenv("HY4_CG_CACHE") ? (size_t)std::max(1, atoi(getenv("HY4_CG_CACHE"))) : 16;
+            static const bool cg_log = getenv("HY4_CG_LOG") && atoi(getenv("HY4_CG_LOG")) != 0;
+            ++cg_n_capture;
+            const double t_cap0 = now_s();
+            if (cg_log) fprintf(stderr, "[graph] capture #%ld: T=%d tree=%d list=%d s_causal=%d s_swa=%d grid=%d dfly_cap=%d (p0 %d, cache %zu)\n", cg_n_capture, key.T, key.is_tree,
+                                key.use_list, key.s_causal, key.s_swa, key.score_grid, key.dfly_cap, p0, cg_cache.size());
+            if (cg_cache.size() >= cg_max) {
                 cg_cache.front().destroy();
                 cg_cache.erase(cg_cache.begin());
             }
@@ -3433,6 +3442,8 @@ public:
                 });
             }
             capturing = false;
+            cg_t_capture += now_s() - t_cap0;
+            if (cg_log) fprintf(stderr, "[graph] capture #%ld took %.1f ms (total %.2f s)\n", cg_n_capture, (now_s() - t_cap0) * 1e3, cg_t_capture);
             if (cg_cap_oom) {
                 fprintf(stderr, "[runner] GPU Graph capture ran low on VRAM (T=%d, peers=%zu); falling back cleanly to eager execution\n", T, peer_runs.size());
                 cg_clear();
