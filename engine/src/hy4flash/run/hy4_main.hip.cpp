@@ -340,7 +340,39 @@ static int run_dump_dfly_batch(Runner& r, const std::string& manifest_path, cons
     return 0;
 }
 
+#if !HY4_CUDA && defined(__linux__)
+// true when the KFD topology lists a gfx906 GPU node (read from sysfs, so it works before HIP starts)
+static bool hy4_kfd_has_gfx906() {
+    for (int n = 0; n < 64; ++n) {
+        const std::string path = "/sys/class/kfd/kfd/topology/nodes/" + std::to_string(n) + "/properties";
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) {
+            if (n > 0) break;
+            continue;
+        }
+        char ln[256];
+        unsigned long v = 0;
+        bool hit = false;
+        while (std::fgets(ln, sizeof ln, f))
+            if (std::sscanf(ln, "gfx_target_version %lu", &v) == 1 && v == 90006) hit = true;
+        std::fclose(f);
+        if (hit) return true;
+    }
+    return false;
+}
+#endif
+
 int main(int argc, char** argv) {
+#if !HY4_CUDA && defined(__linux__)
+    // gfx906 wedge (2026-12-15, 4x MI50): ROCclr pins a pageable copy source > GPU_PINNED_MIN_XFER_SIZE MiB (default 1) in place as a
+    // GPU userptr; under RAM pressure the eviction of those registrations suspends our queues ("qcm fence wait loop timeout" ->
+    // "Failed to evict process queues" -> BACO reset, and here the root port came back at PCIe Gen1). The expert loads are such
+    // copies. Raised before HIP starts so they stage instead (as generate.cpp does); STRATA_PIN_XFER=1 restores pinning, an explicit
+    // GPU_PINNED_MIN_XFER_SIZE wins.
+    // gfx906 only for now (measured there; other AMD archs untested): HIP cannot be asked before it starts, so the KFD topology
+    // says whether a gfx906 (gfx_target_version 90006) is present.
+    if (!std::getenv("GPU_PINNED_MIN_XFER_SIZE") && !std::getenv("STRATA_PIN_XFER") && hy4_kfd_has_gfx906()) setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);
+#endif
 #if defined(__linux__) && !HY4_CUDA
     // Must run before any worker thread is created: hipHostRegister on Linux HIP creates KFD userptr mappings that
     // kernel.numa_balancing=1 otherwise invalidates, stalling AMD GPU queues for 77-236 s (numa_balancing.hpp).

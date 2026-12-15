@@ -23,6 +23,8 @@ static uint64_t fnv(const void* p, size_t n) {
     return h;
 }
 int main(int argc, char** argv) {
+    // 2 GB of pageable expert copies: stage them instead of ROCclr pin-in-place (see hy4_main.hip.cpp; the pinned path wedged GPU 0)
+    if (!std::getenv("GPU_PINNED_MIN_XFER_SIZE")) setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);
     std::string path;
     int layer = 3, M = 2048, reps = 5;
     for (int i = 1; i < argc; ++i) {
