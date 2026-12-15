@@ -943,13 +943,15 @@ __global__ void __launch_bounds__(256, OCC) k_attend_q8_w8(const __half* __restr
     __shared__ __align__(16) uint32_t sQi[QI8 ? 2 * 16 * QIP : 4];  // [term hi, lo][16 rows][QIP]
     __shared__ float sQs[QI8 ? 16 * 16 : 1];
     __shared__ float sKs[64];
-    __shared__ __align__(16) _Float16 sP_own[QI8 ? 8 : 16 * PP];
-    // QI8: sQi is dead after phase 1 (which ends on a barrier), so sP lives in it: keeps LDS under 32 KB, 2 blocks per CU
-    _Float16* const sP = QI8 ? reinterpret_cast<_Float16*>(sQi) : sP_own;
+    // sP has its own buffer: Q (sQi, sQ) is read again by every later key tile of the block (prefill blocks run up to 32 tiles)
+    __shared__ __align__(16) _Float16 sP[16 * PP];
     __shared__ __align__(16) _Float16 sKV[64 * KVP];  // sK[64 keys][KVP] (phase 1), sVt[64 cols][KVP] (phase 2), fp16 after dequant
     __shared__ int s_slot[64];
     __shared__ uint8_t s_valid[64];
-    __shared__ float s_m[16][8], s_l[16][8];
+    // the softmax's cross-group max / sum live in sKV between phase 1 (ends on a barrier) and phase 2's first V write (after a barrier):
+    // keeps LDS under 32 KB (2 blocks per CU) with sP in its own buffer
+    float(*const s_m)[8] = reinterpret_cast<float(*)[8]>(sKV);
+    float(*const s_l)[8] = reinterpret_cast<float(*)[8]>(reinterpret_cast<float*>(sKV) + 16 * 8);
 
     if constexpr (QI8) {
         // 16 heads x 18 blocks of 32 dims: blocks 0..15 (latent) -> int8 with scale absmax/127, blocks 16..17 (rope) -> fp16 as is
@@ -1199,6 +1201,7 @@ __global__ void __launch_bounds__(256, OCC) k_attend_q8_w8(const __half* __restr
         for (int ch = 0; ch < 8; ++ch)
 #pragma unroll
             for (int hi = 0; hi < 4; ++hi) o[ch][hi] *= corr[hi];
+        lds_barrier();  // s_l (in sKV) is read by every thread before the first V chunk overwrites it
 
         // ---- Phase 2: O += P @ V (8 latent chunks of 64 columns; V transposed into sKV[col][key], stride 66)
         for (int ch = 0; ch < 8; ++ch) {
