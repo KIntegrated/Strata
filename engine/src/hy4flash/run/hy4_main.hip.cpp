@@ -792,11 +792,12 @@ int main(int argc, char** argv) {
     int V = r.c.vocab;
     r.pf_eng_tok = tok.data();
     r.pf_eng_total = T0;
-    r.prefetch_engram(tok.data(), 0, std::min(r.Tc, T0));
+    r.pf_first = 0;
+    r.prefetch_engram(tok.data(), 0, r.pf_chunk_len(0, T0));
     std::vector<float> hl;
     int last_p0 = 0, last_T = 0;
     while (done < T0) {
-        int T = std::min(r.Tc, T0 - done);
+        int T = r.pf_chunk_len(done, T0);
         if (!r.forward_chunk(tok.data(), done, T, err)) {
             fprintf(stderr, "forward: %s\n", err.c_str());
             return 1;

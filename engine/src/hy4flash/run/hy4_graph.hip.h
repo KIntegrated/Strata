@@ -1822,6 +1822,17 @@ public:
     int ep_next = 0;
     const int32_t* pf_eng_tok = nullptr;  // upfront whole-prompt Engram prefetch: kicks next chunk at Layer 11 while GPU runs Layers 11..41
     int pf_eng_total = 0;
+    int pf_first = 0;  // first position this prompt read starts at (with pf_eng_tok): its first chunk is pf_chunk_len's short one
+    // Prefill chunk length at p0 of a read ending at total. The first chunk's Engram rows are a cold SSD fetch that nothing overlaps (later
+    // chunks' rows load under the previous chunk from its second Engram layer on): 4096 tokens kept GPU 0 idle ~3.9 s. The read ramps up
+    // instead: HY4_PF_FIRST_CHUNK tokens (default 1024; 0 = off), then twice the tokens read so far (1024, 2048, 4096, ...) up to Tc, so
+    // each chunk's fetch (~680 tok/s cold) fits under the previous chunk's compute (~380 tok/s).
+    int pf_chunk_len(int p0, int total) const {
+        static const int first = getenv("HY4_PF_FIRST_CHUNK") ? atoi(getenv("HY4_PF_FIRST_CHUNK")) : 1024;
+        int T = std::min(Tc, total - p0);
+        if (engram_ready && first > 0 && p0 >= pf_first) T = std::min(T, std::max(first, 2 * (p0 - pf_first)));
+        return T;
+    }
     double t_engram_wait = 0, t_eng_issue = 0, t_eng_prep = 0;
     int n_eng_dec = 0;
 
@@ -3461,7 +3472,7 @@ public:
                 if (!engram_prep_rest(err)) return false;
                 if (T > 8) t_engram_cpu += now_s() - tq;
                 if (pf_eng_tok && p0 + T < pf_eng_total) {
-                    const int np0 = p0 + T, nT = std::min(Tc, pf_eng_total - np0);
+                    const int np0 = p0 + T, nT = pf_chunk_len(np0, pf_eng_total);
                     prefetch_engram(pf_eng_tok, np0, nT);
                 }
             }

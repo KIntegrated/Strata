@@ -525,9 +525,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // they overlap the rest of this chunk instead of starting after it (the SSD reads of a 4096-token chunk take seconds)
         r.pf_eng_tok = tok.data();
         r.pf_eng_total = T0;
-        r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+        r.pf_first = done;
+        r.prefetch_engram(tok.data(), done, r.pf_chunk_len(done, T0));
         while (done < T0) {
-            int T = std::min(r.Tc, T0 - done);
+            int T = r.pf_chunk_len(done, T0);
             if (!r.forward_chunk(tok.data(), done, T, err)) {
                 failed = true;
                 break;
