@@ -1944,6 +1944,10 @@ public:
     };
     EPrep* ep_rest = nullptr;
     EPrep ep[2];
+    // HY4_ENG_LOG=1: Engram prefetch timeline on stderr (issue, per-module fetch done, host waits), times from the first event
+    static bool eng_log() { static const bool on = getenv("HY4_ENG_LOG") && atoi(getenv("HY4_ENG_LOG")) != 0; return on; }
+    double eng_t0 = -1;
+    double eng_now() { const double t = now_s(); if (eng_t0 < 0) eng_t0 = t; return (t - eng_t0) * 1e3; }
     int ep_next = 0;
     const int32_t* pf_eng_tok = nullptr;  // upfront whole-prompt Engram prefetch: kicks next chunk at Layer 11 while GPU runs Layers 11..41
     int pf_eng_total = 0;
@@ -2001,12 +2005,14 @@ public:
                 if (!eio.fetch_raw(ids.data(), ids.size(), e->raw, err)) {
                     e->ok = false; e->err = err; e->ok_rest = false; e->pm0.set_value(); return;
                 }
+                if (eng_log()) fprintf(stderr, "[englog] %9.1f p0=%d module 0 fetched\n", eng_now(), p0);
                 e->pm0.set_value();
                 for (int mo = 1; mo < 4; ++mo) {
                     hash_mo(mo, ids.data(), e->valid + (size_t)mo * Tc * 16);
                     if (!eio.fetch_raw(ids.data(), ids.size(), e->raw + (size_t)mo * Tc * 16 * 100, err)) {
                         e->ok_rest = false; e->err = err; return;
                     }
+                    if (eng_log()) fprintf(stderr, "[englog] %9.1f p0=%d module %d fetched\n", eng_now(), p0, mo);
                 }
             }
             return;
@@ -2052,6 +2058,7 @@ public:
             e.pm0 = std::promise<void>();
             e.fm0 = e.pm0.get_future();
         }
+        if (eng_log()) fprintf(stderr, "[englog] %9.1f issue p0=%d T=%d slot %d\n", eng_now(), p0, T, (int)(&e - ep));
         e.fut = std::async(std::launch::async, [this, &e, tok_all, p0, T]() { ep_compute(&e, tok_all, p0, T); });
         ep_next ^= 1;
     }
@@ -2070,7 +2077,9 @@ public:
             if (ep[s].pending && ep[s].p0 == p0 && ep[s].T == T && (ep[s].tree.M == (tree ? tree->M : 0))) e = &ep[s];
         if (e && e->staged) {
             // decode: only module 0 (needed at layer 1) is awaited here; modules 1..3 keep loading while the GPU runs layers 1..10 (engram_prep_rest, before module 1's layer)
+            const double tw0 = eng_log() ? eng_now() : 0;
             e->fm0.get();
+            if (eng_log() && T > 8) fprintf(stderr, "[englog] %9.1f p0=%d prep (layer 1) waited %.1f ms\n", eng_now(), p0, eng_now() - tw0);
             if (!e->ok) {
                 err = e->err;
                 return false;
@@ -2114,7 +2123,9 @@ public:
         if (!ep_rest) return true;
         EPrep* e = ep_rest;
         ep_rest = nullptr;
+        const double tw0 = eng_log() ? eng_now() : 0;
         e->fut.get();
+        if (eng_log() && e->T > 8) fprintf(stderr, "[englog] %9.1f p0=%d prep_rest (layer 11) waited %.1f ms\n", eng_now(), e->p0, eng_now() - tw0);
         e->pending = false;
         if (!e->ok_rest) {
             err = e->err;
