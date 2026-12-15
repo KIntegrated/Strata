@@ -120,6 +120,54 @@ __global__ void __launch_bounds__(512) k_moe_route(const ExpertDev* __restrict__
     if (t == 511) { wcnt[0] = c[511]; wcnt[1] = sc[511]; wcnt[2] = fl[511]; wcnt[3] = fill[511]; }
 }
 
+#if !HY4_CUDA
+// k_moe_route for P <= 256 (decode / verify, M <= 16): the same outputs from one packed scan (four 16-bit fields: cv, b16, b32,
+// b64; each total <= P <= 256) done with wave shuffles plus one LDS step, instead of two 9-step Hillis-Steele scans over LDS
+// (~40 barriers; 11 us on gfx906 at M = 1, on every GPU's critical path in a multi-GPU step). A token's 16 experts are distinct, so
+// cv <= M <= 16 and there is no 128-row bucket (wcnt[3] = 0).
+__global__ void __launch_bounds__(512) k_moe_route_small(const ExpertDev* __restrict__ ex, const int32_t* __restrict__ idx, int P, int* __restrict__ cnt, int* __restrict__ off,
+                                                          int* __restrict__ pairs, int* __restrict__ active, int* __restrict__ nact, int* __restrict__ wcnt,
+                                                          int* __restrict__ wl16, int* __restrict__ wl32, int* __restrict__ wl64) {
+    __shared__ int c[512], fill[512];
+    __shared__ unsigned long long wsum[16];
+    const int t = threadIdx.x;
+    c[t] = 0;
+    fill[t] = 0;
+    __syncthreads();
+    for (int i = t; i < P; i += 512)
+        if (!ex[idx[i]].pad) atomicAdd(&c[idx[i]], 1);
+    __syncthreads();
+    const int cv = c[t];
+    const int f = cv > 0, b16 = (cv > 0 && cv <= 16) ? 1 : 0, b32 = cv == 1 ? 1 : 0, b64 = cv > 1 ? 1 : 0;
+    unsigned long long x = (unsigned long long)cv | ((unsigned long long)b16 << 16) | ((unsigned long long)b32 << 32) | ((unsigned long long)b64 << 48);
+    const int ws = warpSize, lane = t % ws, wid = t / ws;
+    for (int d = 1; d < ws; d <<= 1) {
+        const unsigned long long y = __shfl_up(x, d);
+        if (lane >= d) x += y;
+    }
+    if (lane == ws - 1) wsum[wid] = x;
+    __syncthreads();
+    for (int w = 0; w < wid; ++w) x += wsum[w];
+    const int incl = (int)(x & 0xFFFF), i16 = (int)((x >> 16) & 0xFFFF), i32 = (int)((x >> 32) & 0xFFFF), i64 = (int)((x >> 48) & 0xFFFF);
+    const int inclf = i32 + i64;  // cv > 0 <=> cv == 1 or cv > 1
+    cnt[t] = cv;
+    off[t] = incl - cv;
+    if (t == 511) { off[512] = incl; *nact = inclf; wcnt[0] = i16; wcnt[1] = i32; wcnt[2] = i64; wcnt[3] = 0; }
+    if (f) active[inclf - 1] = t;
+    if (b16) wl16[i16 - 1] = t;
+    if (b32) wl32[i32 - 1] = t;
+    if (b64) wl64[i64 - 1] = t;
+    c[t] = incl - cv;  // only thread t read c[t] since the last barrier
+    __syncthreads();
+    for (int i = t; i < P; i += 512) {
+        const int e = idx[i];
+        if (ex[e].pad) continue;
+        const int pos = atomicAdd(&fill[e], 1);
+        pairs[c[e] + pos] = i;
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- decode path (M <= 16)
 // dot products of one weight row (K = 1536, FMT) with MT x-vectors held in LDS as uint4[MT][192]
 // Streams 1 super-block at a time (keeps VGPRs low so occupancy stays high at MT=4/8; bit-identical to loading all 6).
@@ -1772,13 +1820,15 @@ __global__ void __launch_bounds__(256) k_moe_dn_i8_rdna4(const uint8_t* __restri
 __global__ void k_moe_reduce(const float* __restrict__ y, float* __restrict__ z_out, __half* __restrict__ z_out_h,
                              const ExpertDev* __restrict__ ex, const int32_t* __restrict__ topk_idx, int accum) {
     const int t = blockIdx.x;
+    // grid (M, c): block y handles columns y*256 .. (c = 1: all 1536 columns in one block, as before); same sums either way
+    const int n0 = blockIdx.y * blockDim.x, nstep = gridDim.y * blockDim.x;
     __shared__ uint8_t act[MOE_TOPK];
     if (threadIdx.x < MOE_TOPK) {
         const int e = topk_idx[(size_t)t * MOE_TOPK + threadIdx.x];
         act[threadIdx.x] = (ex && e >= 0 && e < MOE_E && ex[e].pad) ? 0 : 1;
     }
     __syncthreads();
-    for (int n = threadIdx.x; n < MOE_D; n += blockDim.x) {
+    for (int n = n0 + threadIdx.x; n < MOE_D; n += nstep) {
         float a = accum ? z_out[(size_t)t * MOE_D + n] : 0.f;
 #pragma unroll
         for (int s = 0; s < MOE_TOPK; ++s)
@@ -2084,6 +2134,12 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         return;
     }
     // k_moe_reduce skips CPU experts via ex[e].pad, so w.y does not need a full memset
+#if !HY4_CUDA
+    static const bool route_small = !getenv("HY4_MOE_ROUTE_SMALL") || atoi(getenv("HY4_MOE_ROUTE_SMALL")) != 0;
+    if (route_small && P <= 256)
+        hipLaunchKernelGGL(skd::k_moe_route_small, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64);
+    else
+#endif
     hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
     if (M <= skd::moe_dec_max_m() && M <= HY4_MOE_DEC_MAXM) {
         // Experts with cnt == 1 run the fast raw-load-pipelined 1-token kernels (3 KB LDS, ~223 GB/s);
@@ -2196,7 +2252,8 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
 #endif
     }
 #endif
-    if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+    // small M: spread the 1536 columns over 6 blocks per token (one block took 9-15 us at M = 1 on gfx906)
+    if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M, M <= 16 ? MOE_D / 256 : 1), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
 }
 
 // simple reference path (any M); same arguments and workspace

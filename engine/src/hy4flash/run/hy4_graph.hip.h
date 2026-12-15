@@ -3148,9 +3148,17 @@ public:
         if (remote_experts) reduce_remote_experts(il, T);
 #endif
         const std::string pm = L(il) + ".mlp";
+        // the peers' sums and the fp16 copy in one launch (HY4_PEER_ADD1=0: one k_add_inplace per peer, then k_f2h)
+        static const bool add1 = !getenv("HY4_PEER_ADD1") || atoi(getenv("HY4_PEER_ADD1")) != 0;
+        PeerSums ps{};
+        int np = 0;
         for (const auto& pr : peer_runs)
-            if (pr.has_layer[il - 1]) hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)pr.d_zpeer0, nz);
-        hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz);
+            if (pr.has_layer[il - 1]) {
+                if (add1 && np < 4) ps.p[np++] = (const float*)pr.d_zpeer0;
+                else hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)pr.d_zpeer0, nz);
+            }
+        if (np > 0) hipLaunchKernelGGL(k_add_peers_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, ps, np, z_h, nz);
+        else hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz);
         lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);
         hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3_dec, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps);
     }

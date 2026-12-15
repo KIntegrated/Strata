@@ -420,6 +420,19 @@ __global__ void k_add_f2h(float* __restrict__ a, const float* __restrict__ b, __
     }
 }
 
+// ---- a += p[0]; a += p[1]; ... (np <= 4 peers' fp32 partial sums, added in peer order); out_h = half(a). One launch for the
+// np k_add_inplace + k_f2h of a multi-GPU decode step; the same additions in the same order, so the same bits.
+struct PeerSums { const float* p[4]; };
+__global__ void k_add_peers_f2h(float* __restrict__ a, PeerSums ps, int np, __half* __restrict__ out_h, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = a[i];
+        for (int k = 0; k < np; ++k) v += ps.p[k][i];
+        a[i] = v;
+        out_h[i] = __float2half(v);
+    }
+}
+
 // ---- fp32 -> fp16
 __global__ void k_f2h(const float* __restrict__ in, __half* __restrict__ out, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
