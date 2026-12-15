@@ -1845,8 +1845,13 @@ public:
     // each chunk's fetch (~680 tok/s cold) fits under the previous chunk's compute (~380 tok/s).
     int pf_chunk_len(int p0, int total) const {
         static const int first = getenv("HY4_PF_FIRST_CHUNK") ? atoi(getenv("HY4_PF_FIRST_CHUNK")) : 1024;
+        // HY4_PF_RAMP: next chunk <= ramp x (tokens read so far), as a factor (default 2.0); rounded to 256 tokens
+        static const double ramp = getenv("HY4_PF_RAMP") ? atof(getenv("HY4_PF_RAMP")) : 2.0;
         int T = std::min(Tc, total - p0);
-        if (engram_ready && first > 0 && p0 >= pf_first) T = std::min(T, std::max(first, 2 * (p0 - pf_first)));
+        if (engram_ready && first > 0 && p0 >= pf_first) {
+            const int lim = std::max(first, ((int)(ramp * (p0 - pf_first)) + 128) / 256 * 256);
+            T = std::min(T, lim);
+        }
         return T;
     }
     double t_engram_wait = 0, t_eng_issue = 0, t_eng_prep = 0;
