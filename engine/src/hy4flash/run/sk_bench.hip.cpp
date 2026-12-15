@@ -12,6 +12,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#ifndef PQ2_BM
+#define PQ2_BM 128
+#define PQ2_TM 8
+#define PQ2_TN 4
+#endif
 #include <string>
 #include <vector>
 
@@ -511,6 +516,13 @@ int main(int argc, char** argv) {
                 bench_one("pqw", [&] {
                     hipLaunchKernelGGL((skd::rdna2::pq::k_rdna2_gemm_pq<FMT_S5, 64, 4, 4, true>), dim3((c.N + 63) / 64, (M + 63) / 64), dim3(256), 0, 0, (const uint8_t*)d_pool, c.N, c.K, d_xq, d_xs, d_y, M, d_wpq, d_weff);
                 });
+                std::vector<float> ypqw((size_t)M * c.N);
+                CK(hipMemcpy(ypqw.data(), d_y, ypqw.size() * 4, hipMemcpyDeviceToHost));
+                bench_one("pq2", [&] {
+                    hipLaunchKernelGGL((skd::rdna2::pq::k_rdna2_gemm_pq2<PQ2_BM, PQ2_TM, PQ2_TN>), dim3((c.N + 63) / 64, (M + PQ2_BM - 1) / PQ2_BM), dim3(256), 0, 0, c.N, c.K, d_xq, d_xs, d_y, M, d_wpq, d_weff);
+                });
+                CK(hipMemcpy(ygot.data(), d_y, ygot.size() * 4, hipMemcpyDeviceToHost));
+                printf("  pq2 vs pqw: %s\n", std::memcmp(ygot.data(), ypqw.data(), ygot.size() * 4) == 0 ? "bitwise equal" : "DIFFER");
                 hipFree(d_x); hipFree(d_xq); hipFree(d_xs); hipFree(d_ref); hipFree(d_y);
             }
             hipFree(d_wpq); hipFree(d_weff);

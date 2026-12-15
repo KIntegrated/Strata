@@ -146,6 +146,104 @@ __global__ void __launch_bounds__(256, 2) k_rdna2_gemm_pq(const uint8_t* __restr
     }
 }
 
+// ---- k_rdna2_gemm_pq2: the PREPACKED_W kernel with a taller block (BM = 128: each thread TM = 8 rows x TN = 4 columns).
+// The 64x64 kernel is LDS-issue bound on wave64 (per 16-k step a thread issues TM + TN/4*4 ds_read_b128 for TM*TN sdot4: 8 per 64,
+// exactly the CU's LDS rate); 8x4 makes it 12 per 128 and halves the W tile reloads per output. Same tiles in k, same sdot4 and
+// fma order per output, so bitwise equal to k_rdna2_gemm_pq.
+__device__ __forceinline__ int pq_xsw(int r, int k) { return k ^ ((r >> 2) & 3); }
+
+// sdot4_k16 (sk_rdna2.hip.h) reading a swizzled xs tile: 16-byte unit k of row r lives at unit k ^ ((r >> 2) & 3). A wave's TM-row
+// groups start 4 rows (256 B) apart, i.e. on the same banks; unswizzled every X ds_read_b128 was a 4-way conflict (~20% of CU cycles).
+template <int TM, int TN>
+__device__ __forceinline__ void sdot4_k16_xsw(const int* xs, const int* ws_g, int m0, int n0, int (&ih)[TM][TN]) {
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) ih[i][j] = 0;
+#pragma unroll
+    for (int k4 = 0; k4 < 4; ++k4) {
+        int4 a4[TM];
+#pragma unroll
+        for (int i = 0; i < TM; ++i) a4[i] = *reinterpret_cast<const int4*>(xs + (m0 + i) * 16 + pq_xsw(m0 + i, k4) * 4);
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            int b[TN];
+            hy4::skd::rdna2::ld_w_vec<TN, false>(ws_g + (k4 * 4 + kk) * 64, n0, b);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const int av = kk == 0 ? a4[i].x : kk == 1 ? a4[i].y : kk == 2 ? a4[i].z : a4[i].w;
+#pragma unroll
+                for (int j = 0; j < TN; ++j) ih[i][j] = sdot4_i32(av, b[j], ih[i][j]);
+            }
+        }
+    }
+}
+
+template <int BM, int TM, int TN>
+__global__ void __launch_bounds__(256, 2) k_rdna2_gemm_pq2(int N, int K, const uint8_t* __restrict__ Xq, const __half* __restrict__ Xs, float* __restrict__ Y, int M,
+                                                           const int* __restrict__ Wpq_i, const float* __restrict__ Weff_f) {
+    static_assert((256 / (R2_BN / TN)) * TM == BM, "block tile");
+    __shared__ __align__(16) int ws_i8[64 * 64];
+    __shared__ __align__(16) int xs_hi[BM * 16];
+    __shared__ float ws_eff[4][64];
+    __shared__ float d_hi[BM];
+    constexpr int T_N = R2_BN / TN;
+    const int tid = threadIdx.x;
+    const int bn = blockIdx.x * R2_BN, bm = blockIdx.y * BM;
+    const int nsb = K >> 8;
+    const int tn = tid % T_N, tm = tid / T_N;
+    const int m0 = tm * TM, n0 = tn * TN;
+    const int r = tid >> 2, q = tid & 3;
+    const int ng64 = K >> 6;
+    const int* wbase = Wpq_i + (size_t)(bn >> 6) * nsb * 4096;
+    const float* ebase = Weff_f + (size_t)(bn >> 6) * nsb * 256;
+
+    float acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
+
+    for (int sb = 0; sb < nsb; ++sb) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            *reinterpret_cast<int4*>(&ws_i8[(tid + l * 256) * 4]) = *reinterpret_cast<const int4*>(wbase + (size_t)sb * 4096 + (tid + l * 256) * 4);
+        ws_eff[q][r] = ebase[(size_t)sb * 256 + q * 64 + r];
+#pragma nounroll
+        for (int g = 0; g < 4; ++g) {
+#pragma unroll
+            for (int h = 0; h < BM / 64; ++h) {
+                const int rr = r + h * 64;
+                const int mr = bm + rr;
+                const int mrc = mr < M ? mr : M - 1;
+                *reinterpret_cast<int4*>(&xs_hi[rr * 16 + pq_xsw(rr, q) * 4]) = *reinterpret_cast<const int4*>(Xq + (size_t)mrc * K + sb * 256 + g * 64 + q * 16);
+                if (q == 0) d_hi[rr] = __half2float(Xs[(size_t)mrc * ng64 + sb * 4 + g]);
+            }
+            __syncthreads();
+            float we[TN];
+            hy4::skd::rdna2::ld_we<TN, false>(ws_eff[g], n0, we);
+            const int* ws_g = ws_i8 + g * 16 * 64;
+            int ih[TM][TN];
+            sdot4_k16_xsw<TM, TN>(xs_hi, ws_g, m0, n0, ih);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const float dh = d_hi[m0 + i];
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf((float)ih[i][j], dh * we[j], acc[i][j]);
+            }
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int mr = bm + m0 + i;
+        if (mr >= M) continue;
+        float* yp = Y + (size_t)mr * N + bn + n0;
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+            if (bn + n0 + j < N) yp[j] = acc[i][j];
+    }
+}
 
 // ---- host side: grow-only scratch (W prepack + X prequant), per-call prepack, dispatch ----
 // The prepacked W tile is only 1 B/element (vs ~0.7-0.8 for S5/S6), so caching it per weight
@@ -197,7 +295,10 @@ inline void pq_dispatch(hipStream_t s, const uint8_t* W, int N, int K, const __h
     __half* xs = reinterpret_cast<__half*>(sc.buf + wpq_bytes + weff_bytes + xq_bytes);
     hipLaunchKernelGGL((k_prepack_w<FMT>), dim3((unsigned)nt, (unsigned)nsb), dim3(256), 0, s, W, N, K, wpq, weff);
     hipLaunchKernelGGL(k_prequant_x64, dim3((unsigned)(((size_t)M * (K >> 6) + 255) / 256)), dim3(256), 0, s, X, M, K, xq, xs);
-    hipLaunchKernelGGL((k_rdna2_gemm_pq<FMT, 64, 4, 4, true>), dim3((unsigned)(N >> 6), (unsigned)((M + 63) >> 6)), dim3(256), 0, s, W, N, K, xq, xs, Y, M, wpq, weff);
+    // HY4_PQ_V2=0: the original kernel (rollback / A-B; bitwise equal)
+    static const int v2 = getenv("HY4_PQ_V2") ? atoi(getenv("HY4_PQ_V2")) : 1;
+    if (v2) hipLaunchKernelGGL((k_rdna2_gemm_pq2<64, 4, 4>), dim3((unsigned)(N >> 6), (unsigned)((M + 63) >> 6)), dim3(256), 0, s, N, K, xq, xs, Y, M, wpq, weff);
+    else hipLaunchKernelGGL((k_rdna2_gemm_pq<FMT, 64, 4, 4, true>), dim3((unsigned)(N >> 6), (unsigned)((M + 63) >> 6)), dim3(256), 0, s, W, N, K, xq, xs, Y, M, wpq, weff);
 }
 
 }  // namespace pq
