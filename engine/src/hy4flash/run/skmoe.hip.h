@@ -40,8 +40,11 @@ inline size_t moe_ws_bytes(int M) {
     const size_t P = (size_t)M * MOE_TOPK;
     const size_t m128 = (size_t)moe_max128((int)P);
     return moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4) +
-           moe_align((size_t)M * MOE_D * 2) + moe_align((size_t)M * 48 * 4) + moe_align(P * 48 * 4);  // pre-quantized z (two terms) + scales, h2 scales
+           moe_align((size_t)M * MOE_D * 2) + moe_align((size_t)M * 48 * 4) + moe_align(P * 48 * 4) +  // pre-quantized z (two terms) + scales, h2 scales
+           moe_align(((P >> 6) + 512 + 2) * 4);                                                          // tiles64 list + count
 }
+// upper bound of the 64-row tile list: sum over experts with cnt > 32 of ceil(cnt / 64) <= P / 64 + #such experts (<= P / 33, <= 512)
+inline int moe_max64(int P) { return (P >> 6) + (P / 33 < MOE_E ? P / 33 : MOE_E) + 1; }
 
 namespace skd {
 
@@ -695,6 +698,9 @@ __global__ void __launch_bounds__(256, 2) k_moe_dn_rdna2(const uint8_t* __restri
     }
 }
 
+#ifndef HY4_MOE_PQ_LB
+#define HY4_MOE_PQ_LB 2
+#endif
 // ---------------------------------------------------------------- prefill MoE on pre-quantized activations
 // rdna2_sdot4_loop quantizes the activation tile (two int8 terms per 64-element group) inside every block, so the gate/up
 // input of a token is re-quantized by all 48 column blocks and the down input by all 24. k_moe_prequant2t does it once per
@@ -768,6 +774,52 @@ __global__ void __launch_bounds__(256) k_moe_prequant2t(const __half* __restrict
     }
 }
 
+// xs tile swizzle (16-byte unit k of row r stored at unit k ^ ((r >> 2) & 3)): the 4 row groups a wave64 reads at once sit 256 B
+// apart, which put every ds_read_b128 into a 4-way bank conflict. HY4_MOE_XSWZ=0: linear layout.
+#ifndef HY4_MOE_XSWZ
+#define HY4_MOE_XSWZ 1
+#endif
+#if HY4_MOE_XSWZ
+#define HY4_MOE_XSW(r, k) ((k) ^ (((r) >> 2) & 3))
+#else
+#define HY4_MOE_XSW(r, k) (k)
+#endif
+// k4 unroll of the MoE inner loop: full (4) for 1-term, none (1) for two terms - unrolled, the two-term loop's register demand spills
+// (gfx906, M = 4096 bench: 1-term 64.0 -> 60.0 ms with 4; two-term 114 -> 177 ms). HY4_MOE_K4U overrides both.
+#ifdef HY4_MOE_K4U
+#define HY4_MOE_K4U_1T HY4_MOE_K4U
+#define HY4_MOE_K4U_2T HY4_MOE_K4U
+#else
+#define HY4_MOE_K4U_1T 4
+#define HY4_MOE_K4U_2T 1
+#endif
+// rdna2::sdot4_k16 with a bounded k4 unroll: fully unrolled, the compiler hoists all 16 k-packs' LDS loads (~128 VGPRs) and
+// at wave64's 128-VGPR cap (2 blocks of 256 threads per CU) spills ~650 B/lane to scratch. Same sdot4 order: bitwise equal.
+template <int TM, int TN, bool SPLIT_GU, int K4U = 1>
+__device__ __forceinline__ void sdot4_k16_w64(const int* xs, const int* ws_g, int m0, int n0, int (&ih)[TM][TN]) {
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) ih[i][j] = 0;
+#pragma unroll K4U
+    for (int k4 = 0; k4 < 4; ++k4) {
+        int4 a4[TM];
+#pragma unroll
+        for (int i = 0; i < TM; ++i) a4[i] = *reinterpret_cast<const int4*>(xs + (m0 + i) * 16 + (HY4_MOE_XSW(m0 + i, k4)) * 4);
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            int b[TN];
+            rdna2::ld_w_vec<TN, SPLIT_GU>(ws_g + (k4 * 4 + kk) * 64, n0, b);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const int a = kk == 0 ? a4[i].x : kk == 1 ? a4[i].y : kk == 2 ? a4[i].z : a4[i].w;
+#pragma unroll
+                for (int j = 0; j < TN; ++j) ih[i][j] = sdot4_i32(a, b[j], ih[i][j]);
+            }
+        }
+    }
+}
+
 // rdna2_sdot4_loop (TWO_TERM) with the activation tile copied from pre-quantized rows instead of quantized in the loop.
 // qrow_fn(r) -> pre-quantized row (3072 B), drow_fn(r) -> its 48 scales. Same arithmetic and order as rdna2_sdot4_loop.
 // TWO = false: only the hi term (1-term activations, like HY4_RDNA2_1TERM for the dense GEMMs): half the sdot4 work.
@@ -789,8 +841,8 @@ __device__ __forceinline__ void sdot4_loop_pq2(rdna2::Rdna2Smem<BM, true>& sm, c
             if (r < BM) {
                 const int gg = sb * 4 + g;
                 const uint8_t* qp = qrow_fn(r) + gg * 128 + q * 16;
-                *reinterpret_cast<int4*>(&sm.xs_hi[r * 16 + q * 4]) = *reinterpret_cast<const int4*>(qp);
-                if constexpr (TWO) *reinterpret_cast<int4*>(&sm.xs_lo[r * 16 + q * 4]) = *reinterpret_cast<const int4*>(qp + 64);
+                *reinterpret_cast<int4*>(&sm.xs_hi[r * 16 + HY4_MOE_XSW(r, q) * 4]) = *reinterpret_cast<const int4*>(qp);
+                if constexpr (TWO) *reinterpret_cast<int4*>(&sm.xs_lo[r * 16 + HY4_MOE_XSW(r, q) * 4]) = *reinterpret_cast<const int4*>(qp + 64);
                 if (q == 0) {
                     const float* dp = drow_fn(r) + gg * 2;
                     sm.d_hi[r] = dp[0];
@@ -802,7 +854,7 @@ __device__ __forceinline__ void sdot4_loop_pq2(rdna2::Rdna2Smem<BM, true>& sm, c
             rdna2::ld_we<TN, SPLIT_GU>(sm.ws_eff[g], n0, we);
             const int* ws_g = sm.ws_i8 + g * 16 * 64;
             int ih[TM][TN];
-            rdna2::sdot4_k16<TM, TN, SPLIT_GU>(sm.xs_hi, ws_g, m0, n0, ih);
+            sdot4_k16_w64<TM, TN, SPLIT_GU, TWO ? HY4_MOE_K4U_2T : HY4_MOE_K4U_1T>(sm.xs_hi, ws_g, m0, n0, ih);
 #pragma unroll
             for (int i = 0; i < TM; ++i) {
                 const float dh = sm.d_hi[m0 + i];
@@ -810,7 +862,7 @@ __device__ __forceinline__ void sdot4_loop_pq2(rdna2::Rdna2Smem<BM, true>& sm, c
                 for (int j = 0; j < TN; ++j) acc[i][j] = fmaf((float)ih[i][j], dh * we[j], acc[i][j]);
             }
             if constexpr (TWO) {
-                rdna2::sdot4_k16<TM, TN, SPLIT_GU>(sm.xs_lo, ws_g, m0, n0, ih);
+                sdot4_k16_w64<TM, TN, SPLIT_GU, TWO ? HY4_MOE_K4U_2T : HY4_MOE_K4U_1T>(sm.xs_lo, ws_g, m0, n0, ih);
 #pragma unroll
                 for (int i = 0; i < TM; ++i) {
                     const float dl = sm.d_lo[m0 + i];
@@ -823,6 +875,94 @@ __device__ __forceinline__ void sdot4_loop_pq2(rdna2::Rdna2Smem<BM, true>& sm, c
     }
 }
 
+#ifndef HY4_MOE_PIPE
+#define HY4_MOE_PIPE 1
+#endif
+#if !defined(HY4_MOE_WMAP) && HY4_MOE_PIPE
+#define HY4_MOE_WMAP 0  // measured: no gain (stores conflict-free, but the weight loads coalesce worse)
+#elif !defined(HY4_MOE_WMAP)
+#define HY4_MOE_WMAP 0  // sdot4_loop_pq2 keeps 4 lanes per row
+#endif
+// sdot4_loop_pq2 software-pipelined: the next activation tile (and, in the last group, the next super-block's raw weights)
+// is loaded into registers before the current group computes, and stored to LDS after it, so the global/L2 latency hides
+// behind the sdot4 work instead of sitting between two barriers. Same LDS tiles, same sdot4/fma order: bitwise equal.
+template <int FMT, int BM, int TM, int TN, bool SPLIT_GU, bool TWO, class QRowFn, class DRowFn>
+__device__ __forceinline__ void sdot4_loop_pq3(rdna2::Rdna2Smem<BM, true>& sm, const uint8_t* wr, int nsb, QRowFn qrow_fn, DRowFn drow_fn, int m0, int n0,
+                                               float (&acc)[TM][TN]) {
+    const int tid = threadIdx.x;
+    // HY4_MOE_WMAP=1: wave w unpacks sub-group w of rows 0..63 (ws_i8 stores to 64 consecutive banks); 0: 4 lanes per row (4-way conflicts)
+#if HY4_MOE_WMAP
+    const int drow = tid & 63, dg = tid >> 6;
+#else
+    const int drow = tid >> 2, dg = tid & 3;
+#endif
+    const int r = tid >> 2, q = tid & 3;
+    const bool xr = r < BM;
+    constexpr int SB = sk_sb_bytes(FMT);
+    const uint8_t* qrow = xr ? qrow_fn(r) : nullptr;
+    const float* drw = xr ? drow_fn(r) : nullptr;
+    int4 xh = make_int4(0, 0, 0, 0), xl = xh;
+    float dh = 0.f, dl = 0.f;
+    auto load_x = [&](int gg) {
+        if (xr) {
+            const uint8_t* qp = qrow + gg * 128 + q * 16;
+            xh = *reinterpret_cast<const int4*>(qp);
+            if constexpr (TWO) xl = *reinterpret_cast<const int4*>(qp + 64);
+            if (q == 0) {
+                dh = drw[gg * 2];
+                if constexpr (TWO) dl = drw[gg * 2 + 1];
+            }
+        }
+    };
+    RawSub<FMT> raw;
+    load_raw<FMT>(wr, dg, raw);
+    load_x(0);
+    for (int sb = 0; sb < nsb; ++sb) {
+        sm.ws_eff[dg][drow] = rdna2::unpack_sub_i8_kmaj<FMT>(raw, dg, sm.ws_i8, drow);
+#pragma nounroll
+        for (int g = 0; g < 4; ++g) {
+            if (xr) {
+                *reinterpret_cast<int4*>(&sm.xs_hi[r * 16 + HY4_MOE_XSW(r, q) * 4]) = xh;
+                if constexpr (TWO) *reinterpret_cast<int4*>(&sm.xs_lo[r * 16 + HY4_MOE_XSW(r, q) * 4]) = xl;
+                if (q == 0) {
+                    sm.d_hi[r] = dh;
+                    if constexpr (TWO) sm.d_lo[r] = dl;
+                }
+            }
+            __syncthreads();
+            const int gn = sb * 4 + g + 1;
+            if (gn < nsb * 4) load_x(gn);
+            if (g == 3 && sb + 1 < nsb) load_raw<FMT>(wr + (size_t)(sb + 1) * SB, dg, raw);
+            float we[TN];
+            rdna2::ld_we<TN, SPLIT_GU>(sm.ws_eff[g], n0, we);
+            const int* ws_g = sm.ws_i8 + g * 16 * 64;
+            int ih[TM][TN];
+            sdot4_k16_w64<TM, TN, SPLIT_GU, TWO ? HY4_MOE_K4U_2T : HY4_MOE_K4U_1T>(sm.xs_hi, ws_g, m0, n0, ih);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const float d = sm.d_hi[m0 + i];
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf((float)ih[i][j], d * we[j], acc[i][j]);
+            }
+            if constexpr (TWO) {
+                sdot4_k16_w64<TM, TN, SPLIT_GU, TWO ? HY4_MOE_K4U_2T : HY4_MOE_K4U_1T>(sm.xs_lo, ws_g, m0, n0, ih);
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    const float d = sm.d_lo[m0 + i];
+#pragma unroll
+                    for (int j = 0; j < TN; ++j) acc[i][j] = fmaf((float)ih[i][j], d * we[j], acc[i][j]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+#if HY4_MOE_PIPE
+#define HY4_MOE_LOOP sdot4_loop_pq3
+#else
+#define HY4_MOE_LOOP sdot4_loop_pq2
+#endif
+
 template <int FMT, int BM, int TM, int TN_GU, bool TWO>
 __device__ __forceinline__ void gu_pq_body(rdna2::Rdna2Smem<BM, true>& sm, const uint8_t* body, int bx, int ty, int n, int base, const int* pairs, const uint8_t* zq,
                                            const float* zd, __half* h2) {
@@ -831,7 +971,11 @@ __device__ __forceinline__ void gu_pq_body(rdna2::Rdna2Smem<BM, true>& sm, const
     const int tid = threadIdx.x;
     const int tn = tid % T_N, tm = tid / T_N;
     const int m0 = tm * TM, n0 = tn * TN_GU;
+#if HY4_MOE_WMAP
+    const int drow = tid & 63;  // = the unpack row of sdot4_loop_pq3
+#else
     const int drow = tid >> 2;
+#endif
     const int wrow = drow < 32 ? bx * 32 + drow : MOE_D + bx * 32 + (drow - 32);
     const uint8_t* wr = body + 3072 + (size_t)wrow * 6 * SB;
     float acc[TM][2 * TN_GU];
@@ -844,7 +988,7 @@ __device__ __forceinline__ void gu_pq_body(rdna2::Rdna2Smem<BM, true>& sm, const
         ml = ml < n ? ml : n - 1;
         return pairs[base + ml] >> 4;
     };
-    sdot4_loop_pq2<FMT, BM, TM, 2 * TN_GU, true, TWO>(
+    HY4_MOE_LOOP<FMT, BM, TM, 2 * TN_GU, true, TWO>(
         sm, wr, 6, [&](int r) { return zq + (size_t)tok(r) * (MOE_D * 2); }, [&](int r) { return zd + (size_t)tok(r) * 48; }, m0, n0, acc);
     const __half* sqx = (const __half*)body;
 #pragma unroll
@@ -864,27 +1008,74 @@ __device__ __forceinline__ void gu_pq_body(rdna2::Rdna2Smem<BM, true>& sm, const
     }
 }
 
-template <int BM, int TM, int TN_GU, bool TWO>
-__global__ void __launch_bounds__(256, 2) k_moe_gu_pq(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const uint8_t* __restrict__ zq,
+// 64-row tile list for the prefill kernels: the (expert, tile) pairs of experts with cnt > lo, so the grid holds only real tiles
+// (a grid of ceil(M / 64) tiles per active expert is ~97 % empty blocks at M = 4096: 1.5 M blocks that each hold 26 KB of LDS).
+__global__ void __launch_bounds__(512) k_moe_tiles64(const int* __restrict__ cnt, int lo, int* __restrict__ tiles, int* __restrict__ ntiles) {
+    __shared__ int sc[512];
+    const int t = threadIdx.x;
+    const int c = cnt[t];
+    const int nt = c > lo ? (c + 63) >> 6 : 0;
+    sc[t] = nt;
+    __syncthreads();
+    for (int d = 1; d < 512; d <<= 1) {
+        const int a = t >= d ? sc[t - d] : 0;
+        __syncthreads();
+        sc[t] += a;
+        __syncthreads();
+    }
+    const int ex = sc[t] - nt;
+    for (int k = 0; k < nt; ++k) tiles[ex + k] = t | (k << 16);
+    if (t == 511) *ntiles = sc[t];
+}
+
+// TL: blockIdx.z indexes the tile list (tiles, *ntiles) instead of (active expert, blockIdx.y)
+template <int BM, int TM, int TN_GU, bool TWO, bool TL = false>
+__global__ void __launch_bounds__(256, HY4_MOE_PQ_LB) k_moe_gu_pq(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const uint8_t* __restrict__ zq,
                                                       const float* __restrict__ zd, const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
-                                                      const int* __restrict__ active, const int* __restrict__ nact, __half* __restrict__ h2, int nlo, int nhi) {
+                                                      const int* __restrict__ active, const int* __restrict__ nact, __half* __restrict__ h2, int nlo, int nhi,
+                                                      const int* __restrict__ tiles = nullptr) {
     __shared__ rdna2::Rdna2Smem<BM, true> sm;
-    if ((int)blockIdx.z >= *nact) return;
-    const int e = active[blockIdx.z];
+    int e, ty;
+    if constexpr (TL) {
+        if ((int)blockIdx.z >= nact[0]) return;  // nact = the tile count here
+        const int tv = tiles[blockIdx.z];
+        e = tv & 0xFFFF;
+        ty = tv >> 16;
+    } else {
+        if ((int)blockIdx.z >= *nact) return;
+        e = active[blockIdx.z];
+        ty = blockIdx.y;
+    }
     const int n = cnt[e];
     if (n <= nlo || n > nhi) return;
-    if ((int)blockIdx.y * BM >= n) return;
+    if (ty * BM >= n) return;
     const ExpertDev ed = ex[e];
     const uint8_t* body = sec4 + ed.body_off;
     switch (ed.gu_code) {
-        case FMT_S1_25: gu_pq_body<FMT_S1_25, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
-        case FMT_S1_5: gu_pq_body<FMT_S1_5, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
-        case FMT_S2: gu_pq_body<FMT_S2, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
-        case FMT_S3: gu_pq_body<FMT_S3, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
-        case FMT_S4: gu_pq_body<FMT_S4, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
-        case FMT_S5: gu_pq_body<FMT_S5, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
-        case FMT_S6: gu_pq_body<FMT_S6, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
-        case FMT_S8: gu_pq_body<FMT_S8, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, zq, zd, h2); break;
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 0
+        case FMT_S1_25: gu_pq_body<FMT_S1_25, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
+#if (!defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 1) && !defined(HY4_MOE_NO_S15)
+        case FMT_S1_5: gu_pq_body<FMT_S1_5, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 2
+        case FMT_S2: gu_pq_body<FMT_S2, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 3
+        case FMT_S3: gu_pq_body<FMT_S3, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 4
+        case FMT_S4: gu_pq_body<FMT_S4, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 5
+        case FMT_S5: gu_pq_body<FMT_S5, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 6
+        case FMT_S6: gu_pq_body<FMT_S6, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 8
+        case FMT_S8: gu_pq_body<FMT_S8, BM, TM, TN_GU, TWO>(sm, body, blockIdx.x, ty, n, off[e], pairs, zq, zd, h2); break;
+#endif
         default: break;
     }
 }
@@ -897,7 +1088,11 @@ __device__ __forceinline__ void dn_pq_body(rdna2::Rdna2Smem<BM, true>& sm, const
     const int tid = threadIdx.x;
     const int tn = tid % T_N, tm = tid / T_N;
     const int m0 = tm * TM, n0 = tn * TN;
+#if HY4_MOE_WMAP
+    const uint8_t* wr = dnw + (size_t)(bx * rdna2::R2_BN + (tid & 63)) * 6 * SB;  // = the unpack row of sdot4_loop_pq3
+#else
     const uint8_t* wr = dnw + (size_t)(bx * rdna2::R2_BN + (tid >> 2)) * 6 * SB;
+#endif
     float acc[TM][TN];
 #pragma unroll
     for (int i = 0; i < TM; ++i)
@@ -908,7 +1103,7 @@ __device__ __forceinline__ void dn_pq_body(rdna2::Rdna2Smem<BM, true>& sm, const
         ml = ml < n ? ml : n - 1;
         return base + ml;
     };
-    sdot4_loop_pq2<FMT, BM, TM, TN, false, TWO>(
+    HY4_MOE_LOOP<FMT, BM, TM, TN, false, TWO>(
         sm, wr, 6, [&](int r) { return hq + (size_t)slot(r) * (MOE_D * 2); }, [&](int r) { return hd + (size_t)slot(r) * 48; }, m0, n0, acc);
 #pragma unroll
     for (int i = 0; i < TM; ++i) {
@@ -922,28 +1117,53 @@ __device__ __forceinline__ void dn_pq_body(rdna2::Rdna2Smem<BM, true>& sm, const
     }
 }
 
-template <int BM, int TM, int TN, bool TWO>
-__global__ void __launch_bounds__(256, 2) k_moe_dn_pq(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
+template <int BM, int TM, int TN, bool TWO, bool TL = false>
+__global__ void __launch_bounds__(256, HY4_MOE_PQ_LB) k_moe_dn_pq(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
                                                       const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
                                                       const int* __restrict__ active, const int* __restrict__ nact, const uint8_t* __restrict__ hq,
-                                                      const float* __restrict__ hd, float* __restrict__ y, int nlo, int nhi) {
+                                                      const float* __restrict__ hd, float* __restrict__ y, int nlo, int nhi, const int* __restrict__ tiles = nullptr) {
     __shared__ rdna2::Rdna2Smem<BM, true> sm;
-    if ((int)blockIdx.z >= *nact) return;
-    const int e = active[blockIdx.z];
+    int e, ty;
+    if constexpr (TL) {
+        if ((int)blockIdx.z >= nact[0]) return;
+        const int tv = tiles[blockIdx.z];
+        e = tv & 0xFFFF;
+        ty = tv >> 16;
+    } else {
+        if ((int)blockIdx.z >= *nact) return;
+        e = active[blockIdx.z];
+        ty = blockIdx.y;
+    }
     const int n = cnt[e];
     if (n <= nlo || n > nhi) return;
-    if ((int)blockIdx.y * BM >= n) return;
+    if (ty * BM >= n) return;
     const ExpertDev ed = ex[e];
     const uint8_t* dnw = sec4 + ed.body_off + ed.dn_off;
     switch (ed.dn_code) {
-        case FMT_S1_25: dn_pq_body<FMT_S1_25, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
-        case FMT_S1_5: dn_pq_body<FMT_S1_5, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
-        case FMT_S2: dn_pq_body<FMT_S2, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
-        case FMT_S3: dn_pq_body<FMT_S3, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
-        case FMT_S4: dn_pq_body<FMT_S4, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
-        case FMT_S5: dn_pq_body<FMT_S5, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
-        case FMT_S6: dn_pq_body<FMT_S6, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
-        case FMT_S8: dn_pq_body<FMT_S8, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, hq, hd, topk_w, y); break;
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 0
+        case FMT_S1_25: dn_pq_body<FMT_S1_25, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
+#if (!defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 1) && !defined(HY4_MOE_NO_S15)
+        case FMT_S1_5: dn_pq_body<FMT_S1_5, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 2
+        case FMT_S2: dn_pq_body<FMT_S2, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 3
+        case FMT_S3: dn_pq_body<FMT_S3, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 4
+        case FMT_S4: dn_pq_body<FMT_S4, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 5
+        case FMT_S5: dn_pq_body<FMT_S5, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 6
+        case FMT_S6: dn_pq_body<FMT_S6, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
+#if !defined(HY4_MOE_FMT_ONLY) || HY4_MOE_FMT_ONLY == 8
+        case FMT_S8: dn_pq_body<FMT_S8, BM, TM, TN, TWO>(sm, dnw, blockIdx.x, ty, n, off[e], pairs, hq, hd, topk_w, y); break;
+#endif
         default: break;
     }
 }
@@ -1719,6 +1939,7 @@ struct MoeWs {
     uint8_t* zq;  // [M][24 groups][hi 64 | lo 64] pre-quantized z (two terms)
     float* zd;    // [M][24][2] its scales
     float* hd;    // [P][24][2] scales of h2 once it is quantized in place (h2 rows then hold [24][hi 64 | lo 64])
+    int* tiles64; // [moe_max64(P)] (expert | tile << 16) for the 64-row kernels, count at tiles64[moe_max64(P)]
 };
 inline MoeWs moe_ws_split(void* ws, int P) {
     uint8_t* w = (uint8_t*)ws;
@@ -1749,6 +1970,8 @@ inline MoeWs moe_ws_split(void* ws, int P) {
     s.zd = (float*)w;
     w += moe_align(M * 48 * 4);
     s.hd = (float*)w;
+    w += moe_align(P * 48 * 4);
+    s.tiles64 = (int*)w;
     return s;
 }
 
@@ -1763,17 +1986,29 @@ inline void launch_moe_rdna2(hipStream_t s, const uint8_t* sec4_base, const Expe
     if (pq_env) {
         const int P = M * MOE_TOPK;
         uint8_t* hq = reinterpret_cast<uint8_t*>(w.h2);
+        // HY4_MOE_TL=0: the 64-row kernels over (active expert x ceil(M/64)) instead of the tile list
+        static const int tl_env = getenv("HY4_MOE_TL") ? atoi(getenv("HY4_MOE_TL")) : 1;
+        const int mt64 = moe_max64(P);
         auto run = [&](auto two_tag) {
             constexpr bool TWO = decltype(two_tag)::value;
             hipLaunchKernelGGL(k_moe_prequant2t, dim3((unsigned)(((size_t)M * 96 + 255) / 256)), b, 0, s, z, M, nullptr, w.zq, w.zd);
             hipLaunchKernelGGL((k_moe_gu_pq<16, 2, 1, TWO>), dim3(MOE_D / 32, 1, eb), b, 0, s, sec4_base, experts, w.zq, w.zd, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 0, 16);
             if (M > 16) hipLaunchKernelGGL((k_moe_gu_pq<32, 4, 1, TWO>), dim3(MOE_D / 32, 1, eb), b, 0, s, sec4_base, experts, w.zq, w.zd, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 16, 32);
-            if (M > 32) hipLaunchKernelGGL((k_moe_gu_pq<64, 4, 2, TWO>), dim3(MOE_D / 32, (M + 63) / 64, eb), b, 0, s, sec4_base, experts, w.zq, w.zd, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 32, INF);
+            if (M > 32 && tl_env) {
+                hipLaunchKernelGGL(k_moe_tiles64, dim3(1), dim3(512), 0, s, w.cnt, 32, w.tiles64, w.tiles64 + mt64);
+                hipLaunchKernelGGL((k_moe_gu_pq<64, 4, 2, TWO, true>), dim3(MOE_D / 32, 1, mt64), b, 0, s, sec4_base, experts, w.zq, w.zd, w.cnt, w.off, w.pairs, w.active,
+                                   w.tiles64 + mt64, w.h2, 32, INF, w.tiles64);
+            } else if (M > 32)
+                hipLaunchKernelGGL((k_moe_gu_pq<64, 4, 2, TWO>), dim3(MOE_D / 32, (M + 63) / 64, eb), b, 0, s, sec4_base, experts, w.zq, w.zd, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 32, INF);
             // h2 rows are filled for the occupied slots 0 .. off[512]-1 (k_moe_route packs every evaluated pair there); quantize them in place
             hipLaunchKernelGGL(k_moe_prequant2t, dim3((unsigned)(((size_t)P * 96 + 255) / 256)), b, 0, s, w.h2, P, w.off + 512, hq, w.hd);
             hipLaunchKernelGGL((k_moe_dn_pq<16, 2, 2, TWO>), dim3(MOE_D / rdna2::R2_BN, 1, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, hq, w.hd, w.y, 0, 16);
             if (M > 16) hipLaunchKernelGGL((k_moe_dn_pq<32, 4, 2, TWO>), dim3(MOE_D / rdna2::R2_BN, 1, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, hq, w.hd, w.y, 16, 32);
-            if (M > 32) hipLaunchKernelGGL((k_moe_dn_pq<64, 4, 4, TWO>), dim3(MOE_D / rdna2::R2_BN, (M + 63) / 64, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, hq, w.hd, w.y, 32, INF);
+            if (M > 32 && tl_env)
+                hipLaunchKernelGGL((k_moe_dn_pq<64, 4, 4, TWO, true>), dim3(MOE_D / rdna2::R2_BN, 1, mt64), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active,
+                                   w.tiles64 + mt64, hq, w.hd, w.y, 32, INF, w.tiles64);
+            else if (M > 32)
+                hipLaunchKernelGGL((k_moe_dn_pq<64, 4, 4, TWO>), dim3(MOE_D / rdna2::R2_BN, (M + 63) / 64, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, hq, w.hd, w.y, 32, INF);
         };
         if (one_env) run(std::false_type{});
         else run(std::true_type{});
