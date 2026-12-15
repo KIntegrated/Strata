@@ -521,6 +521,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
         int done = start;
         bool cancelled = false, failed = false;
+        // whole-prompt Engram prefetch (as the CLI does): forward_chunk starts the next chunk's row reads at the second Engram layer, so
+        // they overlap the rest of this chunk instead of starting after it (the SSD reads of a 4096-token chunk take seconds)
+        r.pf_eng_tok = tok.data();
+        r.pf_eng_total = T0;
         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
@@ -529,7 +533,6 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 break;
             }
             done += T;
-            if (done < T0) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
             const bool last = done == T0;
             if (done > start) dirty = true;
             if (last) {
@@ -547,6 +550,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 break;
             }
         }
+        r.pf_eng_tok = nullptr;
+        r.pf_eng_total = 0;
+        r.drop_engram_prefetch();  // a cancelled or failed prompt can leave the next chunk's rows pending: never hand them to a later request
         if (failed) {
             proto("ERR forward: %s", err.c_str());
             return 1;

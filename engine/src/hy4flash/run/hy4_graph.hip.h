@@ -1914,6 +1914,14 @@ public:
         e.fut = std::async(std::launch::async, [this, &e, tok_all, p0, T]() { ep_compute(&e, tok_all, p0, T); });
         ep_next ^= 1;
     }
+    // forget prefetched rows nobody will consume (a prompt that stopped early); the slots match on (p0, T) only, not on the tokens
+    void drop_engram_prefetch() {
+        for (int s = 0; s < 2; ++s) {
+            if (ep[s].fut.valid()) ep[s].fut.wait();
+            ep[s].pending = false;
+        }
+        ep_rest = nullptr;
+    }
     bool engram_prep(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         double t0 = now_s();
         EPrep* e = nullptr;
