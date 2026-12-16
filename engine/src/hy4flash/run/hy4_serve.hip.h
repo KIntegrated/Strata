@@ -396,7 +396,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     std::vector<int> h_nf_rows((size_t)r.Tc);
     // HY4_NF_PROBE (default 1): per-stage non-finite counts of each prompt chunk's first 16 rows, read when the chunk ends non-finite
     const bool nf_probe = !getenv("HY4_NF_PROBE") || atoi(getenv("HY4_NF_PROBE")) != 0;
-    std::vector<int> h_nfp((size_t)3 * r.c.n_layers);
+    std::vector<int> h_nfp((size_t)r.nfp_n());
     if (nf_probe) {
         HCK(hipMalloc((void**)&r.d_nfp, h_nfp.size() * sizeof(int)));
         r.nf_probe = true;
@@ -661,11 +661,22 @@ inline int hy4_serve_main(const ServeOpts& o) {
                         static const char* stn[3] = {"engram", "attn", "mlp"};
                         std::string st;
                         int shown = 0;
-                        for (size_t k = 0; k < h_nfp.size() && shown < 6; ++k)
+                        const size_t nst = (size_t)3 * r.c.n_layers;
+                        for (size_t k = 0; k < nst && shown < 6; ++k)
                             if (h_nfp[k]) {
                                 st += (st.empty() ? "" : ", ") + std::string("L") + std::to_string(k / 3) + "." + stn[k % 3] + "=" + std::to_string(h_nfp[k]);
                                 ++shown;
                             }
+                        // inside the MoE layers: the first two layers with a non-finite sub-stage, every sub-stage of them
+                        int lay = 0;
+                        for (int il = 0; il < r.c.n_layers && lay < 2; ++il) {
+                            std::string sub;
+                            for (int k = 0; k < 16; ++k) {
+                                const int v = h_nfp[nst + (size_t)16 * il + k];
+                                if (v) sub += (sub.empty() ? "" : " ") + std::string(r.nf_sub_name(k)) + "=" + std::to_string(v);
+                            }
+                            if (!sub.empty()) { st += "; L" + std::to_string(il) + "{" + sub + "}"; ++lay; }
+                        }
                         fprintf(stderr, "[nonfinite] request %ld: first non-finite stages (rows 0-15): %s; previous decode %s; Engram slots at request start: %s%s\n",
                                 n_req, st.empty() ? "none seen" : st.c_str(), prev_dec.c_str(), ep_state.c_str(), nf_nopf ? " (upfront prefetch off)" : "");
                     }

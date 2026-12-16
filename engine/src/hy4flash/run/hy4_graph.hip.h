@@ -110,6 +110,20 @@ __global__ void k_nf_probe(const float* __restrict__ x, int rl, int* __restrict_
     if (c) atomicAdd(out, c);
 }
 
+// HY4_NF_PROBE sub-stages: the same count for fp16 rows, and expert ids outside [0, 512) of one row of top-k ids
+__global__ void k_nf_probe_h(const __half* __restrict__ x, int rl, int* __restrict__ out) {
+    const __half* r = x + (size_t)blockIdx.x * rl;
+    int c = 0;
+    for (int i = threadIdx.x; i < rl; i += blockDim.x) c += !isfinite(__half2float(r[i]));
+    if (c) atomicAdd(out, c);
+}
+__global__ void k_nf_probe_idx(const int32_t* __restrict__ idx, int k, int* __restrict__ out) {
+    const int32_t* r = idx + (size_t)blockIdx.x * k;
+    int c = 0;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) c += (unsigned)r[i] >= 512u;
+    if (c) atomicAdd(out, c);
+}
+
 struct EngramDev {  // per module, gathered at init
     float* lnw = nullptr;      // [16][96]
     float* kvb = nullptr;      // [5][3072]
@@ -1315,6 +1329,10 @@ public:
             HCK(hipStreamWaitEvent(st, pr.ev_out, 0));
             if (!pr.can_p2p) {
                 HCK(hipMemcpyAsync(pr.d_zpeer0, pr.h_zout, nz * 4, hipMemcpyHostToDevice, st));
+            }
+            if (pr.peer_idx < 3) {
+                if (pr.z16) nf_sub_h(il, 5 + (int)pr.peer_idx, T, (const __half*)pr.d_zpeer0, 1536);
+                else nf_sub_f(il, 5 + (int)pr.peer_idx, T, (const float*)pr.d_zpeer0, 1536);
             }
             if (pr.z16) hipLaunchKernelGGL(k_add_h_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const __half*)pr.d_zpeer0, nz);
             else hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)pr.d_zpeer0, nz);
@@ -2953,8 +2971,12 @@ public:
                 if (tune & TN_TOPK) launch_router_topk16(st, T, F1, rb, moe_idx, moe_w, c.routed_scale, exl, rec);
                 else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, exl, rec);
             }
+            nf_sub_f(il, 0, T, F1, 512);
+            nf_sub_idx(il, T);
+            nf_sub_f(il, 3, T, moe_w, 16);
             size_t nz = (size_t)T * 1536;
             lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1536]
+            nf_sub_f(il, 1, T, z_f, 1536);
             if (hyb) { moe_hybrid_tail(il, T, pm); } else {
             void* mws = T <= 8 ? moe_ws_dec : moe_ws;
             const bool nof = T <= 4 && (tune & TN_NOF2H) && !expert_peers;  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
@@ -2967,10 +2989,13 @@ public:
             if (remote_experts) reduced = nullptr;
 #endif
             { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws, nullptr, nullptr, route_now ? slot_rec : nullptr); }
+            if (reduced) nf_sub_f(il, 4, T, reduced, 1536);
             peers_gather(il, T);
+            if (reduced) nf_sub_f(il, 8, T, reduced, 1536);
             { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz); }
             }
             lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, w16_ok ? (__half*)F1 : nullptr);  // [T][3072]
+            nf_sub_f(il, 9, T, F2, 3072);
             const bool use_sh = lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs;
             float* F3m = use_sh ? F3_dec : (dump ? F3 : (F1 + (size_t)T * 1536));
             if (use_sh) {
@@ -2981,6 +3006,7 @@ public:
             }
             { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3m, H1, nz); }
             lin(pm + ".shared_experts.down_proj.weight", H1, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);  // [T][3072]
+            nf_sub_f(il, 10, T, F3m, 3072);
             { PS _q(this, "combine_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3m, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps); }
             }
         }
@@ -3752,6 +3778,26 @@ public:
         if (!nf_probe || !d_nfp || T <= 8) return;
         const int rows = std::min(T, 16);
         hipLaunchKernelGGL(k_nf_probe, dim3(rows), dim3(256), 0, st, (const float*)x, 4 * HID, d_nfp + 3 * il + stage);
+    }
+    // sub-stages of an MoE layer: slot 3 * n_layers + 16 * il + k (names in nf_sub_name)
+    int nfp_n() const { return 19 * c.n_layers; }
+    static const char* nf_sub_name(int k) {
+        static const char* n[16] = {"router", "latent", "topk_idx", "topk_w", "own_experts", "peer0", "peer1", "peer2",
+                                    "experts_sum", "up_proj", "shared", "?", "?", "?", "?", "?"};
+        return n[k & 15];
+    }
+    int* nf_sub_slot(int il, int k) { return d_nfp + 3 * c.n_layers + 16 * il + k; }
+    void nf_sub_f(int il, int k, int T, const float* p, int rl) {
+        if (!nf_probe || !d_nfp || T <= 8) return;
+        hipLaunchKernelGGL(k_nf_probe, dim3(std::min(T, 16)), dim3(256), 0, st, p, rl, nf_sub_slot(il, k));
+    }
+    void nf_sub_h(int il, int k, int T, const __half* p, int rl) {
+        if (!nf_probe || !d_nfp || T <= 8) return;
+        hipLaunchKernelGGL(k_nf_probe_h, dim3(std::min(T, 16)), dim3(256), 0, st, p, rl, nf_sub_slot(il, k));
+    }
+    void nf_sub_idx(int il, int T) {
+        if (!nf_probe || !d_nfp || T <= 8) return;
+        hipLaunchKernelGGL(k_nf_probe_idx, dim3(std::min(T, 16)), dim3(32), 0, st, (const int32_t*)moe_idx, 16, nf_sub_slot(il, 2));
     }
     bool prof = false;
     double p_eng = 0, p_attn_swa = 0, p_attn_sp = 0, p_mlp0 = 0, p_moe = 0;
