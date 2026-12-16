@@ -1899,7 +1899,22 @@ public:
             // On CUDA, capture both all-VRAM and hybrid by default (unless sm_70 volta-forever); on AMD HIP,
             // hipGraphInstantiate on 42-layer MoE graphs introduces 80-150ms stalls on first verify capture,
             // so default off (opt-in via HY4_HIP_GRAPH=1 / HY4_GPU_GRAPH=1).
-            const bool def_graph = HY4_CUDA ? !vf_block : false;
+            // gfx906 (MI50 / MI60 / Radeon VII), all experts in VRAM: default on. Measured on 4x MI50 (SQ-96): a capture costs
+            // ~40 ms per shape (9-15 shapes in a dfly2 run), and plain decode runs 26.7 -> 24.2 ms/step (graphs + host mailboxes),
+            // 28.8 -> 26.3 ms at an 18.8k context; dfly2 +1-4%; tokens identical. Other HIP archs keep the old default until
+            // measured (HY4_HIP_GRAPH=0/1 overrides either way).
+            bool hip_def = false;
+#if !HY4_CUDA
+            if (!hyb) {
+                hipDeviceProp_t dp{};
+                hip_def = hipGetDeviceProperties(&dp, g.primary_gpu) == hipSuccess && std::strncmp(dp.gcnArchName, "gfx906", 6) == 0;
+                for (const auto& pr : peer_runs) {
+                    hipDeviceProp_t pp{};
+                    if (hipGetDeviceProperties(&pp, pr.dev) != hipSuccess || std::strncmp(pp.gcnArchName, "gfx906", 6) != 0) hip_def = false;
+                }
+            }
+#endif
+            const bool def_graph = HY4_CUDA ? !vf_block : hip_def;
             cuda_graph_on = cg_env ? atoi(cg_env) != 0 : def_graph;
             if (vf_block && !cuda_graph_on) {
                 fprintf(stderr, "[runner] sm_70 under volta-forever: disabling 1024-thread CUDA Graph capture by default (HY4_CUDA_GRAPH=1 overrides)\n");
