@@ -484,6 +484,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // Restore BEFORE parking the outgoing sequence: the park's LRU eviction must never evict the set we are about
         // to restore (with N sets and a ping-pong over N+1 conversations, the target is exactly the LRU one at that
         // moment - parking first turned every switch back into an SSD restore or a full prefill).
+        // A VRAM set that does not reach past the resident start must not be restored at all: restore() overwrites the live KV
+        // (all of the SWA ring and the leading rows), and falling through to the resident start afterwards ran the prompt on
+        // that mixed state (2026-12-16: every engine fault in k_moe_route followed such a "restore failed; falling through").
+        if (pv.ent >= 0 && pv.start <= start) pv = ConvCacheVram::Pick();
         if (pv.ent >= 0) {                                // the VRAM slot wins over the SSD tier: no disk round trip
             int vs = 0;
             if (ccv.restore(r, pv, vs) && vs > start) {

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -31,7 +32,9 @@
         hipError_t e_ = (x);                                                                                          \
         if (e_ != hipSuccess) {                                                                                       \
             fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)e_, hipGetErrorString(e_), __FILE__, __LINE__);      \
-            exit(3);                                                                                                  \
+            fflush(stdout);                                                                                           \
+            fflush(stderr);                                                                                           \
+            std::_Exit(3); /* not exit(): the runtime teardown after a GPU fault blocks, and the server waited 180 s */ \
         }                                                                                                             \
     } while (0)
 
