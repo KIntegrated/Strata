@@ -412,6 +412,8 @@ int main(int argc, char** argv) {
     int dump_dfly_gen = 384;
     float dump_dfly_temp = -0.6f;  // <0: mixed 2/3 greedy + 1/3 sampled at |temp|; 0: pure greedy; >0: sampled
     std::string parity_list;
+    int ppl_prefix = 0, ppl_win = 8;  // --ppl P: teacher-forced scoring of tokens P.. through the decode/verify path (windows of --ppl-win)
+    std::string ppl_dump;             // --ppl-dump FILE: every scored row's fp16 log-probabilities (for KL between runs)
     bool det_flag = true, want_margins = false;
     int ab_rounds = 0, trace_m = 0, trace_off = 0, trace_mut = -1, dump_layer_arg = -1;
     bool ab_sab = false, alloc_only = false, knobs16 = false, dfly_warm = false;
@@ -484,6 +486,9 @@ int main(int argc, char** argv) {
         else if (a == "--mla-inv") g_mla_batch_invariant = atoi(nxt().c_str());
         else if (a == "--spec-exact") scfg.exact = atoi(nxt().c_str()) != 0;
         else if (a == "--parity-m") parity_list = nxt();
+        else if (a == "--ppl") ppl_prefix = atoi(nxt().c_str());
+        else if (a == "--ppl-win") ppl_win = atoi(nxt().c_str());
+        else if (a == "--ppl-dump") ppl_dump = nxt();
         else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
         else if (a == "--conversation-cache-dir") cc_dir = nxt();
         else if (a == "--conversation-cache-gib") cc_gib = atof(nxt().c_str());
@@ -709,6 +714,15 @@ int main(int argc, char** argv) {
         while (f >> v) tok.push_back((int32_t)v);
         if (max_ctx <= 0 && !tok.empty()) max_ctx = (int)tok.size() + gen + 16;
     }
+    std::vector<int32_t> ppl_all;
+    if (ppl_prefix > 0) {
+        if (ppl_prefix >= (int)tok.size() - 1 || ppl_win < 1 || ppl_win > 16) {
+            fprintf(stderr, "--ppl: need 0 < P < tokens - 1 and 1 <= --ppl-win <= 16\n");
+            return 2;
+        }
+        ppl_all = tok;
+        tok.resize(ppl_prefix);  // prefill only the prefix; the rest is fed window by window below
+    }
     size_t min_peer_tot = 0;
     for (int pd : peer_devs) {
         HCK(hipSetDevice(pd));
@@ -860,6 +874,60 @@ int main(int argc, char** argv) {
     r.pacc_report("prefill", (T0 + r.Tc - 1) / r.Tc);
     printf("%s", top_out.c_str());
     fprintf(stderr, "[prefill] total %.2f s = %.1f ppts (engram cpu %.2f s)\n", t_pf, T0 / t_pf, r.t_engram_cpu);
+    if (ppl_prefix > 0) {
+        // Teacher-forced scoring: the last prefill row predicts token P; then windows of W real tokens run through forward_chunk with
+        // M = W (the verify path: bandwidth GEMVs and MoE decode kernels, bitwise equal to M = 1 decode) and row i predicts token p0+i+1.
+        // ppl.tsv: pos target logprob argmax (pos = index of the predicted token).
+        const int L = (int)ppl_all.size();
+        FILE* fo = fopen((out_dir + "/ppl.tsv").c_str(), "w");
+        FILE* fd = ppl_dump.empty() ? nullptr : fopen(ppl_dump.c_str(), "wb");
+        if (!fo || (!ppl_dump.empty() && !fd)) {
+            fprintf(stderr, "--ppl: cannot open the output files\n");
+            return 1;
+        }
+        std::vector<uint16_t> lp16(V);
+        double nll = 0;
+        int n_scored = 0, top1 = 0;
+        auto score = [&](const float* lg, int pos) {
+            const float mx = *std::max_element(lg, lg + V);
+            double z = 0;
+            for (int v = 0; v < V; ++v) z += std::exp((double)lg[v] - mx);
+            const double lz = mx + std::log(z);
+            const int tgt = ppl_all[pos];
+            const double lp = lg[tgt] - lz;
+            const int am = (int)(std::max_element(lg, lg + V) - lg);
+            fprintf(fo, "%d\t%d\t%.6f\t%d\n", pos, tgt, lp, am);
+            nll -= lp;
+            ++n_scored;
+            top1 += am == tgt;
+            if (fd) {
+                for (int v = 0; v < V; ++v) {
+                    const __half h = __float2half((float)(lg[v] - lz));
+                    memcpy(&lp16[v], &h, 2);
+                }
+                fwrite(lp16.data(), 2, V, fd);
+            }
+        };
+        score(&hl[(size_t)(hl.size() / V - 1) * V], ppl_prefix);
+        std::vector<float> wl((size_t)ppl_win * V);
+        const double tp0 = now_s();
+        for (int p0 = ppl_prefix; p0 + 1 < L; p0 += ppl_win) {
+            const int n = std::min(ppl_win, L - 1 - p0);
+            if (!r.forward_chunk(ppl_all.data(), p0, n, err)) {
+                fprintf(stderr, "forward: %s\n", err.c_str());
+                return 1;
+            }
+            r.head(n, 0);
+            HCK(hipStreamSynchronize(r.st));
+            HCK(hipMemcpy(wl.data(), r.logits, (size_t)n * V * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < n; ++i) score(&wl[(size_t)i * V], p0 + i + 1);
+        }
+        fclose(fo);
+        if (fd) fclose(fd);
+        printf("[ppl] %d tokens scored (prefix %d, window %d): mean NLL %.5f, PPL %.4f, top1 %.4f, %.1f s\n", n_scored, ppl_prefix, ppl_win, nll / n_scored,
+               std::exp(nll / n_scored), (double)top1 / n_scored, now_s() - tp0);
+        return 0;
+    }
     // greedy decode
     const double cpu_wait0 = r.t_cpu_wait;
     if (knobs16) { skd::lin_gemv_max_m() = 16; skd::moe_dec_max_m() = 16; }
