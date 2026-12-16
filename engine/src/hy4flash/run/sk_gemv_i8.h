@@ -76,10 +76,14 @@ __device__ __forceinline__ void w_eo(const uint8_t* pl, int u, int& we, int& wo)
         e = (a & 0x0F0F0F0Fu) | he;
         o = ((a >> 4) & 0x0F0F0F0Fu) | ho;
     } else if constexpr (FMT == FMT_S6) {
-        const uint32_t he = ((b & 0x0003u) << 4) | ((b & 0x0030u) << 8) | ((b & 0x0300u) << 12) | ((b & 0x3000u) << 16);
-        const uint32_t ho = ((b & 0x000Cu) << 2) | ((b & 0x00C0u) << 6) | ((b & 0x0C00u) << 10) | ((b & 0xC000u) << 14);
-        e = (a & 0x0F0F0F0Fu) | he;
-        o = ((a >> 4) & 0x0F0F0F0Fu) | ho;
+        // b holds 2 high bits per weight (weight j at bits 2j..2j+1): spread nibble k of b into byte k (= high bits of weights 2k and
+        // 2k+1), then mask the even / odd field into bits 5..6 of each byte next to the doubled low nibble. Same integers as the
+        // per-field shifts (~12 VALU ops instead of ~26; o_proj [3072,16384] 85.7 -> 74.9 us with grouped loads).
+        uint32_t sp = (b | (b << 8)) & 0x00FF00FFu;
+        sp = (sp | (sp << 4)) & 0x0F0F0F0Fu;
+        we = (int)(((a & 0x0F0F0F0Fu) << 1) | ((sp & 0x03030303u) << 5));
+        wo = (int)(((a >> 3) & 0x1E1E1E1Eu) | ((sp & 0x0C0C0C0Cu) << 3));
+        return;
     } else {  // S8: signed bytes as stored
         we = (int)__byte_perm(a, b, 0x6420u);
         wo = (int)__byte_perm(a, b, 0x7531u);
@@ -94,6 +98,12 @@ template <int MT> constexpr int kc_default() { return (4096 / MT) < 512 ? 512 : 
 
 // One block = 8 half-waves (32-lane groups) = (8 / ks) row groups x ks K-parts; a row group owns RW rows. Lane l of a half-wave owns
 // weights 8l..8l+7 of every super-block, i.e. 64-group l >> 3, the same group as X unit 32 s + l.
+// super-blocks loaded ahead per iteration (HY4_GI8_U at build time overrides; 1 = the old loop)
+#ifndef HY4_GI8_U
+#define HY4_GI8_U 0
+#endif
+// (MI50 sweep, all M and formats: only one-token S6 gains - 2 super-blocks ahead; M >= 2 and S8 got slower with more registers)
+template <int FMT, int MT, int RW> constexpr int gi8_unroll() { return HY4_GI8_U > 0 ? HY4_GI8_U : (FMT == FMT_S6 && MT == 1) ? 2 : 1; }
 template <int FMT, int MT, int RW, int KC>
 __device__ __forceinline__ void gi8_body(const uint8_t* __restrict__ W, int N, int K, const uint4* __restrict__ Xq, float* __restrict__ Y, int M, int ks,
                                          int bidx) {
@@ -124,9 +134,37 @@ __device__ __forceinline__ void gi8_body(const uint8_t* __restrict__ W, int N, i
         }
         __syncthreads();
         const int sb0 = k0 >> 8, nsbc = kc >> 8;
-        // this K-part's super-blocks are the global ones with index % ks == kp, in increasing order
+        // this K-part's super-blocks are the global ones with index % ks == kp, in increasing order. U of them are loaded and decoded
+        // before their arithmetic (more loads in flight per wave); the arithmetic stays in the same order, so the bits do not change.
         int s = kp - (sb0 % ks);
         if (s < 0) s += ks;
+        constexpr int U = gi8_unroll<FMT, MT, RW>();
+        for (; s + (U - 1) * ks < nsbc; s += U * ks) {
+            int we[U][RW], wo[U][RW];
+            float ef[U][RW];
+#pragma unroll
+            for (int u = 0; u < U; ++u)
+#pragma unroll
+                for (int r = 0; r < RW; ++r) {
+                    const uint8_t* blk = rp[r] + (size_t)(sb0 + s + u * ks) * SB;
+                    ef[u][r] = sk_eff<FMT>(blk, lane >> 3) * FH;
+                    w_eo<FMT>(blk + 6, lane, we[u][r], wo[u][r]);
+                }
+#pragma unroll
+            for (int u = 0; u < U; ++u)
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const uint4 x = xs[m * (KC / 8) + (s + u * ks) * 32 + lane];
+                    const int c0 = CNEG * (int)x.z;
+                    const float dx = __uint_as_float(x.w);
+#pragma unroll
+                    for (int r = 0; r < RW; ++r) {
+                        const int id = sdot4_i32(we[u][r], (int)x.x, sdot4_i32(wo[u][r], (int)x.y, c0));
+                        const float t = ef[u][r] * dx;
+                        acc[r][m] = fmaf((float)id, t, acc[r][m]);
+                    }
+                }
+        }
         for (; s < nsbc; s += ks) {
             int we[RW], wo[RW];
             float ef[RW];
