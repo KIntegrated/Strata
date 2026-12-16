@@ -709,7 +709,10 @@ __global__ void __launch_bounds__(512) k_router_topk_rank(const float* __restric
     __shared__ float s_den;
     const int e = threadIdx.x;
     const float p = sigmoidf_(logits[(size_t)blockIdx.x * 512 + e]);
-    const float v = p + bias[e];
+    float v = p + bias[e];
+    // a NaN score fails every comparison: all experts took rank 0, ranks 1..15 stayed unwritten and uninitialized LDS went out as expert
+    // indices (the 2026-12-16 server faults in k_moe_route). NaN ranks as -inf instead (finite scores: unchanged, bitwise).
+    if (v != v) v = -3.0e38f;
     ss[e] = v;
     sp[e] = p;
     __syncthreads();

@@ -197,6 +197,7 @@ public:
         if (mla_ws) HCK(hipFree(mla_ws));
         mla_ws_bytes = need + (need >> 2);
         HCK(hipMalloc(&mla_ws, mla_ws_bytes));
+        fprintf(stderr, "[runner] attention workspace grown to %.1f MiB (graphs cleared)\n", mla_ws_bytes / 1048576.0);
         if (getenv("HY4_POISON")) HCK(hipMemset(mla_ws, 0xFF, mla_ws_bytes));
         ++mla_ws_gen;
 #if HY4_HAS_GRAPHS

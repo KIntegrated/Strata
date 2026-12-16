@@ -264,6 +264,13 @@ inline bool finite_row(const float* lg, int V) {
 }
 
 // ---- the loop --------------------------------------------------------------------------------------------------------------------------------------------------
+// counts non-finite floats in x[0, n) into *out (grid-stride; the count is only compared with 0)
+__global__ void k_count_nonfinite(const float* __restrict__ x, size_t n, int* __restrict__ out) {
+    int c = 0;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) c += isfinite(x[i]) ? 0 : 1;
+    if (c) atomicAdd(out, c);
+}
+
 inline int hy4_serve_main(const ServeOpts& o) {
     hipDeviceProp_t p;
     HCK(hipGetDeviceProperties(&p, o.primary_gpu));
@@ -373,6 +380,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
     if (o.cc_vram_gib > 0.0 && !ccv.init(r, o.cc_vram_gib, o.cc_vram_slots, max_ctx)) fprintf(stderr, "[convcache-vram] off\n");
     const bool reuse = o.session_reuse || cc.on || ccv.on;
     bool dirty = false;
+    // non-finite guard: after every prompt chunk the residual stream is checked; a request whose prompt produced NaN/Inf fails alone
+    // (ERR) instead of the engine faulting later. HY4_NF_DUMP=DIR also writes the request's and the previous sequence's token ids there.
+    int* d_nf = nullptr;
+    HCK(hipMalloc((void**)&d_nf, sizeof(int)));
+    const char* nf_dump = getenv("HY4_NF_DUMP");
+    if (nf_dump && !*nf_dump) nf_dump = nullptr;
+    bool nonfinite_prompt = false;
+    long n_req = 0;
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : (ccv.on ? ccv.parked() : -1));
     proto("READY %d stop", max_ctx);
@@ -383,6 +398,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        ++n_req;
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
@@ -460,16 +476,19 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), parked SSD sequence, or a VRAM slot
         int start = 0;
         bool from_ck = false;
+        const char* how = "fresh";  // where the KV of positions < start came from (for the non-finite diagnostic)
+        const int fwd_in = fwd;
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = ConvCache::common(tok.data(), fwd, q.ids);
-            if (n == fwd && fwd < T0) start = fwd;
+            if (n == fwd && fwd < T0) { start = fwd; how = "extend"; }
             else if (cc.on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
                 const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
-                if (s_live > 0 && s_live >= s_ck) start = s_live;
+                if (s_live > 0 && s_live >= s_ck) { start = s_live; how = "rewind"; }
                 else if (s_ck > 0) {
                     start = s_ck;
                     from_ck = true;
+                    how = "ring-ck";
                 }
             }
         }
@@ -486,19 +505,20 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // moment - parking first turned every switch back into an SSD restore or a full prefill).
         // A VRAM set that does not reach past the resident start must not be restored at all: restore() overwrites the live KV
         // (all of the SWA ring and the leading rows), and falling through to the resident start afterwards ran the prompt on
-        // that mixed state (2026-12-16: every engine fault in k_moe_route followed such a "restore failed; falling through").
-        if (pv.ent >= 0 && pv.start <= start) pv = ConvCacheVram::Pick();
-        if (pv.ent >= 0) {                                // the VRAM slot wins over the SSD tier: no disk round trip
+        // that mixed state. The pick still counts for parking below (a returning conversation that is already live is not parked
+        // again), and a start taken from the prompt-end ring checkpoint always gets its ring back (it was skipped whenever a
+        // VRAM pick existed).
+        const bool pv_use = pv.ent >= 0 && pv.start > start;
+        if (pv_use) {                                     // the VRAM slot wins over the SSD tier: no disk round trip
             int vs = 0;
             if (ccv.restore(r, pv, vs) && vs > start) {
                 start = vs;
                 from_ck = false;
                 dirty = false;
+                how = "vram";
             } else {
                 fprintf(stderr, "[convcache-vram] restore failed; falling through\n");
             }
-        } else if (from_ck) {
-            cc.restore_checkpoint(r);
         }
         if (ccv.on && dirty && fwd >= 1024 && (pv.ent < 0 || start <= 0))
             ccv.park(r, tok, fwd);                       // park the outgoing sequence, but never over the restored set
@@ -506,11 +526,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
             cc.park(r, tok, fwd);
             dirty = false;
         }
+        // the prompt-end ring checkpoint goes back only after the parks: they save the live ring as the ring at fwd (restoring it
+        // first parked the checkpoint's ring under fwd, in VRAM and in the SSD file)
+        if (from_ck) cc.restore_checkpoint(r);
         if (pk.ent >= 0) {                                // SSD tier: only when no VRAM slot hit
             std::string cerr;
             if (cc.restore(r, pk, cerr)) {
                 start = pk.start;
                 from_ck = false;
+                how = "ssd";
             } else {
                 fprintf(stderr, "[convcache] %s: reading the prompt instead\n", cerr.c_str());
                 start = 0;
@@ -518,6 +542,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
         }
         if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
+        if (start == 0) how = "fresh";
+        std::vector<int32_t> prev_tok;
+        if (nf_dump) prev_tok.assign(tok.begin(), tok.begin() + std::min((size_t)std::max(fwd_in, 0), tok.size()));
         tok.assign(q.ids.begin(), q.ids.end());
         fwd = 0;
         if (start > 0) proto("RESUME %d", start);
@@ -544,7 +571,28 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 r.head(T, T - 1);
                 if (use_spec) df.snap_h(0);
             }
+            HCK(hipMemsetAsync(d_nf, 0, sizeof(int), r.st));
+            hipLaunchKernelGGL(k_count_nonfinite, dim3(256), dim3(256), 0, r.st, (const float*)r.x, (size_t)T * 4 * HID, d_nf);
             HCK(hipStreamSynchronize(r.st));
+            {
+                int nf = 0;
+                HCK(hipMemcpy(&nf, d_nf, sizeof(int), hipMemcpyDeviceToHost));
+                if (nf > 0) {
+                    fprintf(stderr, "[nonfinite] request %ld: %d non-finite values in the residual stream after the chunk at %d (T %d) of a %d-token prompt; "
+                                    "start %d via %s (live sequence had %d tokens); first chunk: %s\n",
+                            n_req, nf, done - T, T, T0, start, how, fwd_in, done - T == start ? "yes" : "no");
+                    if (nf_dump) {
+                        const std::string base = std::string(nf_dump) + "/nonfinite-" + std::to_string((long)time(nullptr)) + "-" + std::to_string(n_req);
+                        FILE* f1 = fopen((base + ".prompt.tok").c_str(), "w");
+                        FILE* f2 = fopen((base + ".prev.tok").c_str(), "w");
+                        if (f1) { for (int32_t t : tok) fprintf(f1, "%d ", t); fclose(f1); }
+                        if (f2) { for (int32_t t : prev_tok) fprintf(f2, "%d ", t); fclose(f2); }
+                        fprintf(stderr, "[nonfinite] token ids written to %s.{prompt,prev}.tok\n", base.c_str());
+                    }
+                    nonfinite_prompt = true;
+                    break;
+                }
+            }
             r.pflush();
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
@@ -561,6 +609,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (failed) {
             proto("ERR forward: %s", err.c_str());
             return 1;
+        }
+        if (nonfinite_prompt) {  // this request fails alone; its KV is never parked or reused (the next request starts fresh)
+            nonfinite_prompt = false;
+            tok.clear();
+            fwd = 0;
+            dirty = false;
+            cc.ck_pos = -1;
+            proto("ERR non-finite values while reading the prompt (the engine keeps running; the request can be retried)");
+            continue;
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         int made = 0;

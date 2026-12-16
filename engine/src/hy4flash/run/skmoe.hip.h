@@ -49,6 +49,8 @@ inline int moe_max64(int P) { return (P >> 6) + (P / 33 < MOE_E ? P / 33 : MOE_E
 namespace skd {
 
 // ---------------------------------------------------------------- routing (single block, counting sort by expert + compact tile worklists)
+// an expert index outside [0, 512) (only from a router fed non-finite scores, which now map to -inf) is skipped, never dereferenced
+__device__ __forceinline__ bool route_skip(const ExpertDev* __restrict__ ex, int e) { return (unsigned)e >= 512u || ex[e].pad; }
 __global__ void __launch_bounds__(512) k_moe_route(const ExpertDev* __restrict__ ex, const int32_t* __restrict__ idx, int P, int* __restrict__ cnt, int* __restrict__ off, int* __restrict__ pairs,
                                                     int* __restrict__ active, int* __restrict__ nact, int* __restrict__ wcnt, int* __restrict__ wl16, int* __restrict__ wl32,
                                                     int* __restrict__ wl64, int* __restrict__ wl128_e, int* __restrict__ wl128_ty) {
@@ -59,7 +61,7 @@ __global__ void __launch_bounds__(512) k_moe_route(const ExpertDev* __restrict__
     __syncthreads();
     // experts flagged pad != 0 live on the CPU (hybrid placement): their pairs are not evaluated here
     for (int i = t; i < P; i += 512)
-        if (!ex[idx[i]].pad) atomicAdd(&c[idx[i]], 1);
+        if (!route_skip(ex, idx[i])) atomicAdd(&c[idx[i]], 1);
     __syncthreads();
     const int cv = c[t];
     const int f = cv > 0;
@@ -84,7 +86,7 @@ __global__ void __launch_bounds__(512) k_moe_route(const ExpertDev* __restrict__
     __syncthreads();
     for (int i = t; i < P; i += 512) {
         const int e = idx[i];
-        if (ex[e].pad) continue;
+        if (route_skip(ex, e)) continue;
         const int pos = atomicAdd(&fill[e], 1);
         pairs[sc[e] + pos] = i;
     }
@@ -135,7 +137,7 @@ __global__ void __launch_bounds__(512) k_moe_route_small(const ExpertDev* __rest
     fill[t] = 0;
     __syncthreads();
     for (int i = t; i < P; i += 512)
-        if (!ex[idx[i]].pad) atomicAdd(&c[idx[i]], 1);
+        if (!route_skip(ex, idx[i])) atomicAdd(&c[idx[i]], 1);
     __syncthreads();
     const int cv = c[t];
     const int f = cv > 0, b16 = (cv > 0 && cv <= 16) ? 1 : 0, b32 = cv == 1 ? 1 : 0, b64 = cv > 1 ? 1 : 0;
@@ -161,7 +163,7 @@ __global__ void __launch_bounds__(512) k_moe_route_small(const ExpertDev* __rest
     __syncthreads();
     for (int i = t; i < P; i += 512) {
         const int e = idx[i];
-        if (ex[e].pad) continue;
+        if (route_skip(ex, e)) continue;
         const int pos = atomicAdd(&fill[e], 1);
         pairs[c[e] + pos] = i;
     }
