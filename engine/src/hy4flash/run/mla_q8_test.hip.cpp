@@ -34,6 +34,10 @@ int main(int argc, char** argv) {
         {"sparse NH32 causal p0=1000 M=1024 (prefill)", 32, MLA_CAUSAL, 1024, 1000, 32768, 0, 0},
         {"sparse NH32 list2048 p0=18800 M=4096 (prefill)", 32, MLA_LIST, 4096, 18800, 32768, 0, 0},
         {"sparse NH32 causal p0=18800 M=1", 32, MLA_CAUSAL, 1, 18800, 32768, 0, 0},
+        // short decode contexts (a chat's first hundreds of tokens): one key tile per block, latency-bound
+        {"SWA  NH64 win512 p0=150 M=1", 64, MLA_WINDOW, 1, 150, 1024, 1024, 0},
+        {"sparse NH32 causal p0=150 M=1", 32, MLA_CAUSAL, 1, 150, 32768, 0, 0},
+        {"SWA  NH64 win512 p0=150 M=4", 64, MLA_WINDOW, 4, 150, 1024, 1024, 1},
     };
     hipEvent_t e0, e1; hipEventCreate(&e0); hipEventCreate(&e1);
     int fails = 0;
@@ -115,7 +119,12 @@ int main(int argc, char** argv) {
         const double rel = me / std::max(mx, 1e-30), rrms = sqrt(se / std::max(sr, 1e-30));
         const bool ok = rel < 1e-2 && inv_bad == 0;
         fails += !ok;
-        printf("%-36s S=%2d  fast %7.1f us/call  vs simple: rel_max %.2e rel_rms %.2e  inv_bad %d  %s\n", c.name, mla_choose_splits(a), ms * 1000.f / reps, rel, rrms, inv_bad, ok ? "OK" : "FAIL");
+        // FNV-1a of the fast path's output bits: equal hashes across two builds = bitwise-equal kernels
+        uint64_t fh = 1469598103934665603ull;
+        const uint8_t* rb = reinterpret_cast<const uint8_t*>(r2.data());
+        for (size_t i = 0; i < on * 2; ++i) fh = (fh ^ rb[i]) * 1099511628211ull;
+        printf("%-36s S=%2d  fast %7.1f us/call  vs simple: rel_max %.2e rel_rms %.2e  inv_bad %d  bits %016llx  %s\n", c.name, mla_choose_splits(a), ms * 1000.f / reps, rel, rrms,
+               inv_bad, (unsigned long long)fh, ok ? "OK" : "FAIL");
         hipFree(d_c); hipFree(d_q); hipFree(d_s); hipFree(d_k); hipFree(d_nk); hipFree(d_o1); hipFree(d_o2); hipFree(ws);
     }
     printf(fails ? "FAILURES %d\n" : "ALL OK\n", fails);
