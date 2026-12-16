@@ -71,10 +71,12 @@ __device__ __forceinline__ void w_eo(const uint8_t* pl, int u, int& we, int& wo)
         e = a & 0x0F0F0F0Fu;
         o = (a >> 4) & 0x0F0F0F0Fu;
     } else if constexpr (FMT == FMT_S5) {
-        const uint32_t he = ((b & 0x01u) << 4) | ((b & 0x04u) << 10) | ((b & 0x10u) << 16) | ((b & 0x40u) << 22);
-        const uint32_t ho = ((b & 0x02u) << 3) | ((b & 0x08u) << 9) | ((b & 0x20u) << 15) | ((b & 0x80u) << 21);
-        e = (a & 0x0F0F0F0Fu) | he;
-        o = ((a >> 4) & 0x0F0F0F0Fu) | ho;
+        // 1 high bit per weight: spread bit pair (2k, 2k+1) of b into byte k, then mask (same integers as one shift per field)
+        uint32_t sp = (b | (b << 12)) & 0x000F000Fu;
+        sp = (sp | (sp << 6)) & 0x03030303u;
+        we = (int)(((a & 0x0F0F0F0Fu) << 1) | ((sp & 0x01010101u) << 5));
+        wo = (int)(((a >> 3) & 0x1E1E1E1Eu) | ((sp & 0x02020202u) << 4));
+        return;
     } else if constexpr (FMT == FMT_S6) {
         // b holds 2 high bits per weight (weight j at bits 2j..2j+1): spread nibble k of b into byte k (= high bits of weights 2k and
         // 2k+1), then mask the even / odd field into bits 5..6 of each byte next to the doubled low nibble. Same integers as the

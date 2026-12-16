@@ -68,16 +68,38 @@ __device__ __forceinline__ void decode_q8(const uint8_t* pl, int u, uint32_t (&q
 #endif
 // fp16 bit patterns 0x6400 | q of the 8 weights of a lane, as pairs (q[2i] low, q[2i+1] high), straight from the raw words (S4/S5/S6):
 // even / odd weights masked into bytes once, then one byte permute per pair - the same patterns as q_from_raw + the shift/or merge.
-template <int FMT> constexpr bool fast_pat_fmt() { return HY4_FAST_PAT && (FMT == FMT_S4 || FMT == FMT_S5 || FMT == FMT_S6); }
+template <int FMT> constexpr bool fast_pat_fmt() { return HY4_FAST_PAT && (FMT == FMT_S2 || FMT == FMT_S3 || FMT == FMT_S4 || FMT == FMT_S5 || FMT == FMT_S6); }
 template <int FMT>
 __device__ __forceinline__ void pat_from_raw(uint32_t a, uint32_t b, uint32_t (&pat)[4]) {
-    uint32_t x = a & 0x0F0F0F0Fu, y = (a >> 4) & 0x0F0F0F0Fu;  // byte j: weight 2j (x) / 2j + 1 (y), low 4 bits
+    uint32_t x, y;  // byte j: weight 2j (x) / 2j + 1 (y)
+    if constexpr (FMT == FMT_S2 || FMT == FMT_S3) {
+        // a: 2 low bits per weight (16 bits): spread nibble k (weights 2k, 2k+1) into byte k
+        uint32_t sa = (a | (a << 8)) & 0x00FF00FFu;
+        sa = (sa | (sa << 4)) & 0x0F0F0F0Fu;
+        x = sa & 0x03030303u;
+        y = (sa >> 2) & 0x03030303u;
+        if constexpr (FMT == FMT_S3) {  // b: bit 2 of each weight
+            uint32_t sb = (b | (b << 12)) & 0x000F000Fu;
+            sb = (sb | (sb << 6)) & 0x03030303u;
+            x |= (sb & 0x01010101u) << 2;
+            y |= (sb & 0x02020202u) << 1;
+        }
+    } else {
+        x = a & 0x0F0F0F0Fu;
+        y = (a >> 4) & 0x0F0F0F0Fu;
+    }
+    // high bits: spread the field pair of weights 2k, 2k+1 into byte k once (S5: 1 bit each, S6: 2 bits each), then mask the even /
+    // odd field into bit 4 (S5) or bits 4..5 (S6) - the same bytes as one shift per field, in about a third of the VALU ops
     if constexpr (FMT == FMT_S5) {
-        x |= ((b & 0x01u) << 4) | ((b & 0x04u) << 10) | ((b & 0x10u) << 16) | ((b & 0x40u) << 22);
-        y |= ((b & 0x02u) << 3) | ((b & 0x08u) << 9) | ((b & 0x20u) << 15) | ((b & 0x80u) << 21);
+        uint32_t sp = (b | (b << 12)) & 0x000F000Fu;
+        sp = (sp | (sp << 6)) & 0x03030303u;
+        x |= (sp & 0x01010101u) << 4;
+        y |= (sp & 0x02020202u) << 3;
     } else if constexpr (FMT == FMT_S6) {
-        x |= ((b & 0x0003u) << 4) | ((b & 0x0030u) << 8) | ((b & 0x0300u) << 12) | ((b & 0x3000u) << 16);
-        y |= ((b & 0x000Cu) << 2) | ((b & 0x00C0u) << 6) | ((b & 0x0C00u) << 10) | ((b & 0xC000u) << 14);
+        uint32_t sp = (b | (b << 8)) & 0x00FF00FFu;
+        sp = (sp | (sp << 4)) & 0x0F0F0F0Fu;
+        x |= (sp & 0x03030303u) << 4;
+        y |= (sp & 0x0C0C0C0Cu) << 2;
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) pat[i] = 0x64006400u | __builtin_amdgcn_perm(y, x, (uint32_t)i | 0x0C00u | ((uint32_t)(4 + i) << 16) | 0x0C000000u);
