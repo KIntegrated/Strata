@@ -270,6 +270,12 @@ __global__ void k_count_nonfinite(const float* __restrict__ x, size_t n, int* __
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) c += isfinite(x[i]) ? 0 : 1;
     if (c) atomicAdd(out, c);
 }
+// per row (one block per row of rl floats): number of non-finite values
+__global__ void k_rows_nonfinite(const float* __restrict__ x, int rl, int* __restrict__ rows) {
+    int c = 0;
+    for (int i = threadIdx.x; i < rl; i += blockDim.x) c += isfinite(x[(size_t)blockIdx.x * rl + i]) ? 0 : 1;
+    if (c) atomicAdd(&rows[blockIdx.x], c);
+}
 
 inline int hy4_serve_main(const ServeOpts& o) {
     hipDeviceProp_t p;
@@ -384,6 +390,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
     // (ERR) instead of the engine faulting later. HY4_NF_DUMP=DIR also writes the request's and the previous sequence's token ids there.
     int* d_nf = nullptr;
     HCK(hipMalloc((void**)&d_nf, sizeof(int)));
+    int* d_nf_rows = nullptr;
+    HCK(hipMalloc((void**)&d_nf_rows, (size_t)r.Tc * sizeof(int)));
+    std::vector<int> h_nf_rows((size_t)r.Tc);
     const char* nf_dump = getenv("HY4_NF_DUMP");
     if (nf_dump && !*nf_dump) nf_dump = nullptr;
     bool nonfinite_prompt = false;
@@ -552,6 +561,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
         int done = start;
         bool cancelled = false, failed = false;
+        bool nf_retried = false, nf_retry_ok_logged = false;
         // whole-prompt Engram prefetch (as the CLI does): forward_chunk starts the next chunk's row reads at the second Engram layer, so
         // they overlap the rest of this chunk instead of starting after it (the SSD reads of a 4096-token chunk take seconds)
         r.pf_eng_tok = tok.data();
@@ -578,10 +588,23 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 int nf = 0;
                 HCK(hipMemcpy(&nf, d_nf, sizeof(int), hipMemcpyDeviceToHost));
                 if (nf > 0) {
+                    // which rows: ranges of chunk-relative row indices
+                    HCK(hipMemsetAsync(d_nf_rows, 0, (size_t)T * sizeof(int), r.st));
+                    hipLaunchKernelGGL(k_rows_nonfinite, dim3(T), dim3(256), 0, r.st, (const float*)r.x, 4 * HID, d_nf_rows);
+                    HCK(hipMemcpy(h_nf_rows.data(), d_nf_rows, (size_t)T * sizeof(int), hipMemcpyDeviceToHost));
+                    std::string rows;
+                    for (int i = 0; i < T;) {
+                        if (!h_nf_rows[(size_t)i]) { ++i; continue; }
+                        int j = i;
+                        while (j + 1 < T && h_nf_rows[(size_t)j + 1]) ++j;
+                        rows += (rows.empty() ? "" : ",") + std::to_string(i) + (j > i ? "-" + std::to_string(j) : std::string());
+                        i = j + 1;
+                    }
                     fprintf(stderr, "[nonfinite] request %ld: %d non-finite values in the residual stream after the chunk at %d (T %d) of a %d-token prompt; "
-                                    "start %d via %s (live sequence had %d tokens); first chunk: %s\n",
-                            n_req, nf, done - T, T, T0, start, how, fwd_in, done - T == start ? "yes" : "no");
-                    if (nf_dump) {
+                                    "rows %s; start %d via %s (live sequence had %d tokens); first chunk: %s; %s\n",
+                            n_req, nf, done - T, T, T0, rows.c_str(), start, how, fwd_in, done - T == start ? "yes" : "no",
+                            nf_retried ? "the re-run of the chunk is non-finite too (deterministic)" : "re-running the chunk once");
+                    if (nf_dump && !nf_retried) {
                         const std::string base = std::string(nf_dump) + "/nonfinite-" + std::to_string((long)time(nullptr)) + "-" + std::to_string(n_req);
                         FILE* f1 = fopen((base + ".prompt.tok").c_str(), "w");
                         FILE* f2 = fopen((base + ".prev.tok").c_str(), "w");
@@ -589,8 +612,19 @@ inline int hy4_serve_main(const ServeOpts& o) {
                         if (f2) { for (int32_t t : prev_tok) fprintf(f2, "%d ", t); fclose(f2); }
                         fprintf(stderr, "[nonfinite] token ids written to %s.{prompt,prev}.tok\n", base.c_str());
                     }
+                    if (!nf_retried) {  // same chunk again: its KV rows, ring rows and index rows are rewritten; a clean re-run continues the request
+                        nf_retried = true;
+                        done -= T;
+                        r.drop_engram_prefetch();
+                        r.pf_first = done;
+                        continue;
+                    }
                     nonfinite_prompt = true;
                     break;
+                }
+                if (nf_retried && !nf_retry_ok_logged) {
+                    fprintf(stderr, "[nonfinite] request %ld: the re-run of the chunk at %d is finite (transient); the request continues\n", n_req, done - T);
+                    nf_retry_ok_logged = true;
                 }
             }
             r.pflush();
