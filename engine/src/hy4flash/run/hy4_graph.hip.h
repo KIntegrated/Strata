@@ -1100,6 +1100,17 @@ public:
     unsigned* mb_ticket0 = nullptr;  // on GPU 0
     // decode / verify graphs (T <= 16) on a multi-GPU split hand off through the host mailboxes (HY4_PEER_HOSTFLAG, default on)
     bool mb_use(int T) const { return HY4_MBOX && mbox_on && T <= 16 && !hyb && !peer_runs.empty(); }
+    // GPU 0's own expert sum (k_moe_reduce) folded into the mailbox receive of the peers' sums (HY4_MB_FUSE_REDUCE=0: separate kernels)
+    bool mb_fuse_reduce(int il, int T) const {
+        static const bool on = !getenv("HY4_MB_FUSE_REDUCE") || atoi(getenv("HY4_MB_FUSE_REDUCE")) != 0;
+        if (!on || !mb_use(T)) return false;
+#ifdef STRATA_HY4_DISTRIBUTED
+        if (remote_experts) return false;
+#endif
+        for (const auto& pr : peer_runs)
+            if (pr.has_layer[il - 1]) return true;
+        return false;
+    }
     void destroy_peer_runs() {
 #if HY4_CUDA || HY4_HIP_PEERS
         for (auto& pr : peer_runs) {
@@ -3219,7 +3230,11 @@ public:
             for (const auto& pr : peer_runs)
                 if (pr.has_layer[il - 1]) { m.base[np] = pr.mb; m.rctr[np] = pr.mb_ctr0 + 1; ++np; }
             m.ticket = mb_ticket0;
-            if (np > 0) hipLaunchKernelGGL(mbox::k_mb_recv_add_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, m, np, z_h, nz);
+            if (np > 0 && mb_fuse_reduce(il, T)) {
+                const float* y = skd::moe_ws_split(T <= 8 ? moe_ws_dec : moe_ws, T * MOE_TOPK).y;
+                hipLaunchKernelGGL(mbox::k_mb_recv_reduce_add_f2h<ExpertDev>, dim3((nz + 255) / 256), dim3(256), 0, st, y, (const ExpertDev*)(d_experts + (size_t)(il - 1) * 512),
+                                   (const int32_t*)moe_idx, zout_f, m, np, z_h, (int)nz);
+            } else if (np > 0) hipLaunchKernelGGL(mbox::k_mb_recv_add_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, m, np, z_h, nz);
             else hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz);
             lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);
             hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3_dec, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps);
@@ -3273,7 +3288,7 @@ public:
         const size_t nz = (size_t)T * 1536;
         const std::string pm = L(il) + ".mlp";
         void* mws = T <= 8 ? moe_ws_dec : moe_ws;
-        float* reduced = zout_f;
+        float* reduced = mb_fuse_reduce(il, T) ? nullptr : zout_f;  // fused: the tail's mailbox receive adds the slots
 #ifdef STRATA_HY4_DISTRIBUTED
         if (remote_experts) reduced = nullptr;
 #endif

@@ -121,24 +121,19 @@ __global__ void __launch_bounds__(256) k_mb_send_out(char* b, int64_t* ctr, cons
 }
 
 // GPU 0: wait for every listed peer's result (generation rctr[p] + 1), then a += r[0]; a += r[1]; ... (peer order); out_h = half(a).
-// grid ceil(n / 256), block 256; the last block (ticket rctr[4]) advances the counters.
+// grid ceil(n / 256), block 256; the last block (ticket rctr[4]) advances the counters. Thread p polls peer p's flag, so the PCIe
+// round trips of the polls overlap, and a[i] is loaded before the wait.
 struct MbRecv { char* base[4]; int64_t* rctr[4]; unsigned* ticket; };
-__global__ void __launch_bounds__(256) k_mb_recv_add_f2h(float* __restrict__ a, MbRecv m, int np, __half* __restrict__ out_h, size_t n) {
-    __shared__ int64_t sg[4];
-    if (threadIdx.x == 0)
-        for (int p = 0; p < np; ++p) {
-            const int64_t g = *m.rctr[p] + 1;
-            mb_wait(mb_out_flag(m.base[p]), g);
-            sg[p] = g;
-        }
-    __syncthreads();
-    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
-    if (i < n) {
-        float v = a[i];
-        for (int p = 0; p < np; ++p) v += __builtin_nontemporal_load(reinterpret_cast<const float*>(mb_out_slot(m.base[p], sg[p])) + i);
-        a[i] = v;
-        out_h[i] = __float2half(v);
+__device__ __forceinline__ void mb_recv_wait(const MbRecv& m, int np, int64_t* sg) {
+    if (threadIdx.x < np) {
+        const int p = threadIdx.x;
+        const int64_t g = *m.rctr[p] + 1;
+        mb_wait(mb_out_flag(m.base[p]), g);
+        sg[p] = g;
     }
+    __syncthreads();
+}
+__device__ __forceinline__ void mb_recv_done(const MbRecv& m, int np, const int64_t* sg) {
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
@@ -147,6 +142,52 @@ __global__ void __launch_bounds__(256) k_mb_recv_add_f2h(float* __restrict__ a, 
             for (int p = 0; p < np; ++p) *m.rctr[p] = sg[p];
         }
     }
+}
+__global__ void __launch_bounds__(256) k_mb_recv_add_f2h(float* __restrict__ a, MbRecv m, int np, __half* __restrict__ out_h, size_t n) {
+    __shared__ int64_t sg[4];
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    float v = i < n ? a[i] : 0.f;
+    mb_recv_wait(m, np, sg);
+    if (i < n) {
+        for (int p = 0; p < np; ++p) v += __builtin_nontemporal_load(reinterpret_cast<const float*>(mb_out_slot(m.base[p], sg[p])) + i);
+        a[i] = v;
+        out_h[i] = __float2half(v);
+    }
+    mb_recv_done(m, np, sg);
+}
+
+// The same with GPU 0's own expert sum folded in (k_moe_reduce, accum 0, is not launched): z = sum of the active top-k slots of y in
+// slot order, then the peers in peer order - the additions of k_moe_reduce followed by k_mb_recv_add_f2h, in the same order.
+// y: [T][16][1536] per-slot expert outputs, ex: the layer's expert table (pad = not on this GPU), n = T * 1536 (a block never straddles
+// two tokens: 1536 = 6 x 256).
+template <typename Ex>
+__global__ void __launch_bounds__(256) k_mb_recv_reduce_add_f2h(const float* __restrict__ y, const Ex* __restrict__ ex, const int32_t* __restrict__ topk_idx,
+                                                                 float* __restrict__ a, MbRecv m, int np, __half* __restrict__ out_h, int n) {
+    __shared__ int64_t sg[4];
+    __shared__ uint8_t act[16];
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const int t = (blockIdx.x * 256) / 1536, col = i - t * 1536;
+    if (threadIdx.x < 16) {
+        const int e = topk_idx[(size_t)t * 16 + threadIdx.x];
+        act[threadIdx.x] = (ex && e >= 0 && e < 512 && ex[e].pad) ? 0 : 1;
+    }
+    __syncthreads();
+    float v = 0.f;
+    if (i < n) {
+        float ys[16];
+#pragma unroll
+        for (int s = 0; s < 16; ++s) ys[s] = act[s] ? y[((size_t)t * 16 + s) * 1536 + col] : 0.f;
+#pragma unroll
+        for (int s = 0; s < 16; ++s)
+            if (act[s]) v += ys[s];
+    }
+    mb_recv_wait(m, np, sg);
+    if (i < n) {
+        for (int p = 0; p < np; ++p) v += __builtin_nontemporal_load(reinterpret_cast<const float*>(mb_out_slot(m.base[p], sg[p])) + i);
+        a[i] = v;
+        out_h[i] = __float2half(v);
+    }
+    mb_recv_done(m, np, sg);
 }
 
 }  // namespace mbox

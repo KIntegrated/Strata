@@ -45,9 +45,36 @@ __global__ void k_embed_hc(const uint8_t* __restrict__ W, const int32_t* __restr
 }
 
 // ---- RMSNorm over D with optional weight; in fp32, out fp32 and/or fp16
+// D <= 12 * blockDim (every Hy4 use: q_a 1536, index keys 128): the row and the weights are loaded in one unrolled batch before the
+// sum, so a decode row pays one memory latency instead of one per element plus one for w (bitwise: same order of the sum).
 __global__ void k_rms_rows(const float* __restrict__ in, const float* __restrict__ w, float* __restrict__ outf, __half* __restrict__ outh, int D, float eps) {
     __shared__ float sh[32];
     const float* x = in + (size_t)blockIdx.x * D;
+    constexpr int MAXPER = 12;
+    if (D <= MAXPER * (int)blockDim.x) {
+        float xv[MAXPER], wv[MAXPER];
+        float ss = 0;
+#pragma unroll
+        for (int i = 0; i < MAXPER; ++i) {
+            const int d = threadIdx.x + i * blockDim.x;
+            xv[i] = d < D ? x[d] : 0.0f;
+            wv[i] = d < D && w ? w[d] : 1.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < MAXPER; ++i)
+            if (threadIdx.x + i * blockDim.x < D) ss += xv[i] * xv[i];
+        ss = block_sum(ss, sh);
+        const float inv = rsqrtf(ss / D + eps);
+#pragma unroll
+        for (int i = 0; i < MAXPER; ++i) {
+            const int d = threadIdx.x + i * blockDim.x;
+            if (d >= D) break;
+            const float v = xv[i] * inv * wv[i];
+            if (outf) outf[(size_t)blockIdx.x * D + d] = v;
+            if (outh) outh[(size_t)blockIdx.x * D + d] = __float2half(v);
+        }
+        return;
+    }
     float ss = 0;
     for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
     ss = block_sum(ss, sh);
@@ -968,11 +995,23 @@ __global__ void __launch_bounds__(256) k_hc_fin_reduce_norm(const float* __restr
     constexpr int PER = HID / 256;
     // x does not depend on the slab sums: its loads are issued first and overlap the partial sums
     const float* xt = x + (size_t)t * K;
-    float xr[4][PER];
+    float xr[4][PER], nwv[PER];
 #pragma unroll
     for (int i = 0; i < PER; ++i)
 #pragma unroll
         for (int h = 0; h < 4; ++h) xr[h][i] = xt[h * HID + tid + i * 256];
+    // nw and the mix's scale / base do not depend on the sums either: in flight with x
+#pragma unroll
+    for (int i = 0; i < PER; ++i) nwv[i] = nw ? nw[tid + i * 256] : 1.0f;
+    float sc0 = 0.f, sc1 = 0.f, bpre = 0.f, bpost = 0.f;
+    if (tid < NHC) {
+        sc0 = scale[0];
+        bpre = base[tid];
+        if (nout == 8) {
+            sc1 = scale[1];
+            bpost = base[NHC + tid];
+        }
+    }
     // 9 threads sum the 24 slabs in the exact same 0..23 order as k_hc_mix_fin_d
     if (tid < 9) {
         float pv[24];
@@ -986,11 +1025,11 @@ __global__ void __launch_bounds__(256) k_hc_fin_reduce_norm(const float* __restr
     __syncthreads();
     if (tid < NHC) {
         const float inv = rsqrtf(s_acc[8] / K + eps);
-        const float pr = sigmoidf_((tid < nout ? s_acc[tid] * inv : 0.0f) * scale[0] + base[tid]) + hc_eps;
+        const float pr = sigmoidf_((tid < nout ? s_acc[tid] * inv : 0.0f) * sc0 + bpre) + hc_eps;
         s_pre[tid] = pr;
         pre[(size_t)t * NHC + tid] = pr;
         if (nout == 8) {
-            const float po = hc_mag * sigmoidf_(s_acc[NHC + tid] * inv * scale[1] + base[NHC + tid]) + hc_eps;
+            const float po = hc_mag * sigmoidf_(s_acc[NHC + tid] * inv * sc1 + bpost) + hc_eps;
             post[(size_t)t * NHC + tid] = po;
         }
     }
@@ -1009,7 +1048,7 @@ __global__ void __launch_bounds__(256) k_hc_fin_reduce_norm(const float* __restr
 #pragma unroll
     for (int i = 0; i < PER; ++i) {
         const int d = tid + i * 256;
-        const float o = v[i] * invn * (nw ? nw[d] : 1.0f);
+        const float o = v[i] * invn * nwv[i];
         if (outh) outh[(size_t)t * HID + d] = __float2half(o);
         if (outf) outf[(size_t)t * HID + d] = o;
     }

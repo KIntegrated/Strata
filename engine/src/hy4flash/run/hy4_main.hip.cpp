@@ -1150,7 +1150,15 @@ int main(int argc, char** argv) {
         r.prof_report("decode");
         r.pacc_report("decode", (int)times.size());
         if (!enq.empty()) { std::sort(enq.begin(), enq.end()); fprintf(stderr, "[decode] median host enqueue time per step %.1f ms (step %.1f ms)\n", enq[enq.size() / 2] * 1000, times.empty() ? 0.0 : times[times.size() / 2] * 1000); }
+        std::vector<double> times_seq = times;
         std::sort(times.begin(), times.end());
+        if (!times.empty()) {  // which steps are the slow ones (> 2x median), in order
+            const double med = times[times.size() / 2];
+            std::string sl;
+            for (size_t i = 0; i < times_seq.size(); ++i)
+                if (times_seq[i] > 2 * med && sl.size() < 400) sl += " " + std::to_string(i) + ":" + std::to_string((int)(times_seq[i] * 1000));
+            if (!sl.empty()) fprintf(stderr, "[decode] slow steps (index:ms):%s\n", sl.c_str());
+        }
         if (r.n_eng_dec && r.engram_ready) { const EngramStats e1 = r.eio.stats(); const double n = r.n_eng_dec; fprintf(stderr, "[decode] engram io per step: %.1f pages, page-read wall %.3f ms, whole fetch %.3f ms, lookups %.0f (seed+lru hits %.0f)\n", (e1.page_reads - es0.page_reads) / n, (e1.io_seconds - es0.io_seconds) * 1000 / n, (e1.fetch_seconds - es0.fetch_seconds) * 1000 / n, (e1.lookups - es0.lookups) / n, (e1.seed_hits + e1.lru_hits - es0.seed_hits - es0.lru_hits) / n); }
         if (r.n_eng_dec) fprintf(stderr, "[decode] engram per step: prefetch issue %.3f ms, host wait+upload at layer 1 %.3f ms\n", r.t_eng_issue * 1000 / r.n_eng_dec, r.t_eng_prep * 1000 / r.n_eng_dec);
         if (r.hyb) fprintf(stderr, "[hybrid] decode: host waited %.2f ms per step for the CPU experts after queueing the GPU work\n", (r.t_cpu_wait - cpu_wait0) * 1000 / std::max<size_t>(times.size(), 1));
@@ -1165,6 +1173,17 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[cold] decode: %.1f SSD reads per token (%.1f MB), %.1f cache hits per token, SSD %.2f GB/s while reading, pool waited %.2f ms per token for reads, %llu read errors\n", (c1.cold_reads - cold0.cold_reads) / nt,
                     (c1.cold_bytes - cold0.cold_bytes) / 1e6 / nt, (c1.cold_hits - cold0.cold_hits) / nt, (c1.cold_io_s - cold0.cold_io_s) > 0 ? (c1.cold_bytes - cold0.cold_bytes) / 1e9 / (c1.cold_io_s - cold0.cold_io_s) : 0.0,
                     (c1.cold_wait_s - cold0.cold_wait_s) * 1000 / nt, (unsigned long long)c1.cold_errors);
+        }
+        if (!times.empty()) {
+            // step-time distribution (times is sorted): a median can hide a few very slow steps
+            const size_t n = times.size();
+            const double med = times[n / 2];
+            double slow_sum = 0;
+            size_t slow_n = 0;
+            for (double t : times)
+                if (t > 2 * med) { ++slow_n; slow_sum += t; }
+            fprintf(stderr, "[decode] step ms: p10 %.1f p50 %.1f p90 %.1f p99 %.1f max %.1f | %zu steps > 2x median (%.0f ms in all)\n", times[n / 10] * 1000, med * 1000,
+                    times[n * 9 / 10] * 1000, times[std::min(n - 1, n * 99 / 100)] * 1000, times[n - 1] * 1000, slow_n, slow_sum * 1000);
         }
         fprintf(stderr, "[decode] %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms)\n", times.size(), td, times.size() / td, times.empty() ? 0.0 : times[times.size() / 2] * 1000);
         std::ofstream f(out_dir + "/gen_ids.txt");

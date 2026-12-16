@@ -1321,11 +1321,14 @@ __device__ __forceinline__ void attend_q8_w8_body(const __half* __restrict__ qa,
     } else {
         const size_t blk = ((size_t)t * RT + rt) * S + sp;
         float* po = part + blk * (16 * MLA_KV_LORA + 32);
+        // a split with no key tile (l = 0) writes only its (m, l): k_combine skips the rows of a partial whose l is 0
+        if (tb < te || sp == 0) {
 #pragma unroll
-        for (int hi = 0; hi < HPT; ++hi) {
-            float* dst = po + (size_t)(hs + h_base + hi) * MLA_KV_LORA + k_idx;
+            for (int hi = 0; hi < HPT; ++hi) {
+                float* dst = po + (size_t)(hs + h_base + hi) * MLA_KV_LORA + k_idx;
 #pragma unroll
-            for (int ch = 0; ch < 8; ++ch) dst[ch * 64] = o[ch][hi];
+                for (int ch = 0; ch < 8; ++ch) dst[ch * 64] = o[ch][hi];
+            }
         }
         if (w == 0 && kg == 0) {
 #pragma unroll
@@ -2338,8 +2341,10 @@ __global__ void __launch_bounds__(256) k_combine(const float* __restrict__ part,
     const float id = 1.0f / den;
     float a0 = 0.f, a1 = 0.f;
     const float* p = part + blk0 * PB + (size_t)r * MLA_KV_LORA + 2 * tid;
+    // l = 0: the split saw no key (its weights p are all 0, so its row is 0 and adds only zeros): skip it - its row may not be written
 #pragma unroll 8
     for (int s = 0; s < S; ++s) {
+        if (sl[s] == 0.f) continue;
         float2 v = *reinterpret_cast<const float2*>(p + (size_t)s * PB);
         const float wv = sw[s];
         a0 += wv * v.x;
