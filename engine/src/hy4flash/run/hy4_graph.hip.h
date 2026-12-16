@@ -1117,6 +1117,7 @@ public:
         char* mb = nullptr;
         int64_t* mb_ctr0 = nullptr;
         int64_t* mb_ctrp = nullptr;
+        int* d_nfp = nullptr;  // HY4_NF_PROBE on the peer: [41 MoE layers][4] non-finite z / bad idx / non-finite w / non-finite zout, rows 0-15
     };
     std::vector<PeerRun> peer_runs;
     bool mbox_on = false;
@@ -1246,8 +1247,10 @@ public:
                     const size_t t0 = (size_t)t_at(k), tn = (size_t)(t_at(k + 1) - t_at(k));
                     const size_t o = t0 * 1536, n = tn * 1536;
                     HCK(hipStreamWaitEvent(pr.st, pr.ev_cps[k], 0));
+                    if (k == 0) nf_peer_in(pr, il, (int)tn);
                     moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h + o, pr.idx + t0 * 16, pr.w + t0 * 16,
                                 pr.zout + o, (int)tn, pr.moe_ws);
+                    if (k == 0) nf_peer_out(pr, il, (int)tn);
                     hipLaunchKernelGGL(k_f2h, dim3((n + 255) / 256), dim3(256), 0, pr.st, (const float*)(pr.zout + o), pr.zout_h + o, n);
                     HCK(hipEventRecord(pr.ev_hs[k], pr.st));
                     HCK(hipStreamWaitEvent(pr.st_cp, pr.ev_hs[k], 0));
@@ -1272,7 +1275,9 @@ public:
                 HCK(hipEventRecord(pr.ev_cp, pr.st0));
                 HCK(hipSetDevice(pr.dev));
                 HCK(hipStreamWaitEvent(pr.st, pr.ev_cp, 0));
+                nf_peer_in(pr, il, T);
                 moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h, pr.idx, pr.w, pr.zout, T, pr.moe_ws);
+                nf_peer_out(pr, il, T);
                 if (z16_env && pr.zout_h) {
                     hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, pr.st, (const float*)pr.zout, pr.zout_h, nz);
                     HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout_h, pr.dev, nz * 2, pr.st));  // a push from the peer
@@ -1301,7 +1306,9 @@ public:
                 HCK(hipMemcpyAsync(pr.idx, pr.h_idx, (size_t)T * 16 * 4, hipMemcpyHostToDevice, pr.st));
                 HCK(hipMemcpyAsync(pr.w, pr.h_w, (size_t)T * 16 * 4, hipMemcpyHostToDevice, pr.st));
             }
+            nf_peer_in(pr, il, T);
             moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h, pr.idx, pr.w, pr.zout, T, pr.moe_ws);
+            nf_peer_out(pr, il, T);
             if (pr.can_p2p) {
                 HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout, pr.dev, nz * 4, pr.st));
             } else {
@@ -3794,6 +3801,53 @@ public:
     void nf_sub_h(int il, int k, int T, const __half* p, int rl) {
         if (!nf_probe || !d_nfp || T <= 8) return;
         hipLaunchKernelGGL(k_nf_probe_h, dim3(std::min(T, 16)), dim3(256), 0, st, p, rl, nf_sub_slot(il, k));
+    }
+    // peer side: called with the peer's device current, on its stream, before (stage 0..2) / after (stage 3) its experts; rows 0..15 of the call
+    void nf_peer_in(PeerRun& pr, int il, int T) {
+        if (!nf_probe || T <= 8) return;
+        if (!pr.d_nfp) {
+            HCK(hipMalloc((void**)&pr.d_nfp, 41 * 4 * sizeof(int)));
+            HCK(hipMemset(pr.d_nfp, 0, 41 * 4 * sizeof(int)));
+        }
+        const int rows = std::min(T, 16);
+        int* o = pr.d_nfp + (il - 1) * 4;
+        hipLaunchKernelGGL(k_nf_probe_h, dim3(rows), dim3(256), 0, pr.st, (const __half*)pr.z_h, 1536, o + 0);
+        hipLaunchKernelGGL(k_nf_probe_idx, dim3(rows), dim3(32), 0, pr.st, (const int32_t*)pr.idx, 16, o + 1);
+        hipLaunchKernelGGL(k_nf_probe, dim3(rows), dim3(256), 0, pr.st, (const float*)pr.w, 16, o + 2);
+    }
+    void nf_peer_out(PeerRun& pr, int il, int T) {
+        if (!nf_probe || T <= 8 || !pr.d_nfp) return;
+        hipLaunchKernelGGL(k_nf_probe, dim3(std::min(T, 16)), dim3(256), 0, pr.st, (const float*)pr.zout, 1536, pr.d_nfp + (il - 1) * 4 + 3);
+    }
+    // zero every peer's counters (start of a prompt chunk)
+    void nf_peer_reset() {
+        if (!nf_probe) return;
+        for (auto& pr : peer_runs)
+            if (pr.d_nfp) {
+                HCK(hipSetDevice(pr.dev));
+                HCK(hipMemsetAsync(pr.d_nfp, 0, 41 * 4 * sizeof(int), pr.st));
+            }
+        if (!peer_runs.empty()) HCK(hipSetDevice(g.primary_gpu));
+    }
+    // first MoE layer with a non-zero peer counter, per peer: "peerP L<l>{z=.. idx=.. w=.. zout=..}"
+    std::string nf_peer_report() {
+        std::string out;
+        for (auto& pr : peer_runs) {
+            if (!pr.d_nfp) continue;
+            int h[41 * 4];
+            HCK(hipSetDevice(pr.dev));
+            HCK(hipDeviceSynchronize());
+            HCK(hipMemcpy(h, pr.d_nfp, sizeof h, hipMemcpyDeviceToHost));
+            for (int l = 0; l < 41; ++l)
+                if (h[l * 4] | h[l * 4 + 1] | h[l * 4 + 2] | h[l * 4 + 3]) {
+                    char b[160];
+                    snprintf(b, sizeof b, "%speer%zu L%d{z=%d idx=%d w=%d zout=%d}", out.empty() ? "" : " ", pr.peer_idx, l + 1, h[l * 4], h[l * 4 + 1], h[l * 4 + 2], h[l * 4 + 3]);
+                    out += b;
+                    break;
+                }
+        }
+        if (!peer_runs.empty()) HCK(hipSetDevice(g.primary_gpu));
+        return out.empty() ? "peer inputs/outputs clean" : out;
     }
     void nf_sub_idx(int il, int T) {
         if (!nf_probe || !d_nfp || T <= 8) return;

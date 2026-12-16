@@ -403,6 +403,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     // HY4_NF_NOPF=1: no upfront Engram prefetch of a prompt's first chunk (its rows are fetched synchronously at layer 1) - A/B for the transient NaN
     const bool nf_nopf = getenv("HY4_NF_NOPF") && atoi(getenv("HY4_NF_NOPF")) != 0;
+    // HY4_PEER_SYNC_PF=1: synchronize every GPU before a prompt's first chunk (A/B for the transient NaN in the peers' first prefill call)
+    const bool pf_sync = getenv("HY4_PEER_SYNC_PF") && atoi(getenv("HY4_PEER_SYNC_PF")) != 0;
     std::string prev_dec = "none";  // how the previous request decoded (for the non-finite diagnostic)
     // Pictures in the live sequence: (index of the picture's first image-pad token, fingerprint of its resized pixels). The KV of a
     // prefix is reusable across picture requests when the token ids AND the pictures inside it are the same; positions are causal
@@ -619,6 +621,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
         bool nf_retried = false, nf_retry_ok_logged = false;
         // whole-prompt Engram prefetch (as the CLI does): forward_chunk starts the next chunk's row reads at the second Engram layer, so
         // they overlap the rest of this chunk instead of starting after it (the SSD reads of a 4096-token chunk take seconds)
+        if (pf_sync) {
+            int ndev = 0;
+            HCK(hipGetDeviceCount(&ndev));
+            int cur = 0;
+            HCK(hipGetDevice(&cur));
+            for (int d = 0; d < ndev; ++d) { HCK(hipSetDevice(d)); HCK(hipDeviceSynchronize()); }
+            HCK(hipSetDevice(cur));
+        }
         r.pf_eng_tok = tok.data();
         r.pf_eng_total = T0;
         r.pf_first = done;
@@ -634,7 +644,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (!nf_nopf) r.prefetch_engram(tok.data(), done, r.pf_chunk_len(done, T0));
         while (done < T0) {
             int T = r.pf_chunk_len(done, T0);
-            if (r.nf_probe) HCK(hipMemsetAsync(r.d_nfp, 0, h_nfp.size() * sizeof(int), r.st));
+            if (r.nf_probe) {
+                HCK(hipMemsetAsync(r.d_nfp, 0, h_nfp.size() * sizeof(int), r.st));
+                r.nf_peer_reset();
+            }
             if (!r.forward_chunk(tok.data(), done, T, err)) {
                 failed = true;
                 break;
@@ -692,6 +705,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                         }
                         fprintf(stderr, "[nonfinite] request %ld: first non-finite stages (rows 0-15): %s; previous decode %s; Engram slots at request start: %s%s\n",
                                 n_req, st.empty() ? "none seen" : st.c_str(), prev_dec.c_str(), ep_state.c_str(), nf_nopf ? " (upfront prefetch off)" : "");
+                        fprintf(stderr, "[nonfinite] request %ld: on the peers: %s%s\n", n_req, r.nf_peer_report().c_str(), pf_sync ? " (all GPUs synced before the prompt)" : "");
                     }
                     if (nf_dump && !nf_retried) {
                         const std::string base = std::string(nf_dump) + "/nonfinite-" + std::to_string((long)time(nullptr)) + "-" + std::to_string(n_req);
