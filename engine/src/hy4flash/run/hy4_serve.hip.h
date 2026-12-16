@@ -668,7 +668,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // the logits of the last prompt position are on the device now
         const bool greedy_fast = q.s.greedy() && !q.s.penalties();
         bool first = true;
-        const bool spec_path = use_spec && limit > 0;
+        // HY4-VISION: the speculative tree-verify steps rope at p0 + depth and skip the picture-aware positions (vis->fix_q/fix_k are
+        // non-tree only), so a picture request decodes plain: positions stay index + delta for every generated token
+        const bool spec_path = use_spec && limit > 0 && !(has_images && vctx.needs_fix(T0, 1));
         if (spec_path) {
             // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted
             std::string fin, e2;
