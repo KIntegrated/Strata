@@ -102,6 +102,14 @@ static void save_npy_f32(const std::string& path, const float* d, const std::vec
     fclose(f);
 }
 
+// HY4_NF_PROBE: non-finite values of one row (blockIdx.x) of the residual stream, added to *out
+__global__ void k_nf_probe(const float* __restrict__ x, int rl, int* __restrict__ out) {
+    const float* r = x + (size_t)blockIdx.x * rl;
+    int c = 0;
+    for (int i = threadIdx.x; i < rl; i += blockDim.x) c += !isfinite(r[i]);
+    if (c) atomicAdd(out, c);
+}
+
 struct EngramDev {  // per module, gathered at init
     float* lnw = nullptr;      // [16][96]
     float* kvb = nullptr;      // [5][3072]
@@ -3720,18 +3728,30 @@ public:
             if (mo >= 0 && engram_ready) {
                 { PS _q(this, "engram_layer"); engram_layer(mo, il, T); }
                 maybe_dump("x_L" + std::to_string(il) + "_engram", T, 4 * HID, x, 4);
+                nf_probe_stage(il, 0, T);
             }
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); p_eng += tb - ta; ta = tb; }
             if (il >= 1 && pf_pipe) pf_pump(pf_layer_first[il - 1] + pf_nbuf - 1);
             attention_layer(il, p0, T, tree);
             maybe_dump("x_L" + std::to_string(il) + "_attn", T, 4 * HID, x, 4);
+            nf_probe_stage(il, 1, T);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
             mlp_layer(il, T);
             maybe_dump("x_L" + std::to_string(il) + "_mlp", T, 4 * HID, x, 4);
+            nf_probe_stage(il, 2, T);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }
         if (T >= 16 && vcache_nslots > 0 && !vcache_frozen) vcache_rebalance_prefill();
         return true;
+    }
+    // HY4_NF_PROBE (serve, default on): during a prefill chunk (T > 8), count the non-finite values of the chunk's first 16 rows after every
+    // stage (engram / attention / MLP of each layer) into d_nfp[3 * il + stage]; serve reads it when the chunk ends non-finite
+    int* d_nfp = nullptr;
+    bool nf_probe = false;
+    void nf_probe_stage(int il, int stage, int T) {
+        if (!nf_probe || !d_nfp || T <= 8) return;
+        const int rows = std::min(T, 16);
+        hipLaunchKernelGGL(k_nf_probe, dim3(rows), dim3(256), 0, st, (const float*)x, 4 * HID, d_nfp + 3 * il + stage);
     }
     bool prof = false;
     double p_eng = 0, p_attn_swa = 0, p_attn_sp = 0, p_mlp0 = 0, p_moe = 0;

@@ -393,6 +393,16 @@ inline int hy4_serve_main(const ServeOpts& o) {
     int* d_nf_rows = nullptr;
     HCK(hipMalloc((void**)&d_nf_rows, (size_t)r.Tc * sizeof(int)));
     std::vector<int> h_nf_rows((size_t)r.Tc);
+    // HY4_NF_PROBE (default 1): per-stage non-finite counts of each prompt chunk's first 16 rows, read when the chunk ends non-finite
+    const bool nf_probe = !getenv("HY4_NF_PROBE") || atoi(getenv("HY4_NF_PROBE")) != 0;
+    std::vector<int> h_nfp((size_t)3 * r.c.n_layers);
+    if (nf_probe) {
+        HCK(hipMalloc((void**)&r.d_nfp, h_nfp.size() * sizeof(int)));
+        r.nf_probe = true;
+    }
+    // HY4_NF_NOPF=1: no upfront Engram prefetch of a prompt's first chunk (its rows are fetched synchronously at layer 1) - A/B for the transient NaN
+    const bool nf_nopf = getenv("HY4_NF_NOPF") && atoi(getenv("HY4_NF_NOPF")) != 0;
+    std::string prev_dec = "none";  // how the previous request decoded (for the non-finite diagnostic)
     const char* nf_dump = getenv("HY4_NF_DUMP");
     if (nf_dump && !*nf_dump) nf_dump = nullptr;
     bool nonfinite_prompt = false;
@@ -567,9 +577,19 @@ inline int hy4_serve_main(const ServeOpts& o) {
         r.pf_eng_tok = tok.data();
         r.pf_eng_total = T0;
         r.pf_first = done;
-        r.prefetch_engram(tok.data(), done, r.pf_chunk_len(done, T0));
+        std::string ep_state;  // Engram prefetch slots as this request found them
+        for (int s = 0; s < 2; ++s) {
+            char b[160];
+            snprintf(b, sizeof b, "%sslot%d{pending %d p0 %d T %d tree %d staged %d busy %d}", s ? " " : "", s, (int)r.ep[s].pending, r.ep[s].p0, r.ep[s].T,
+                     r.ep[s].tree.M, (int)r.ep[s].staged,
+                     r.ep[s].fut.valid() && r.ep[s].fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready ? 1 : 0);
+            ep_state += b;
+        }
+        if (r.ep_rest) ep_state += " ep_rest set";
+        if (!nf_nopf) r.prefetch_engram(tok.data(), done, r.pf_chunk_len(done, T0));
         while (done < T0) {
             int T = r.pf_chunk_len(done, T0);
+            if (r.nf_probe) HCK(hipMemsetAsync(r.d_nfp, 0, h_nfp.size() * sizeof(int), r.st));
             if (!r.forward_chunk(tok.data(), done, T, err)) {
                 failed = true;
                 break;
@@ -604,6 +624,19 @@ inline int hy4_serve_main(const ServeOpts& o) {
                                     "rows %s; start %d via %s (live sequence had %d tokens); first chunk: %s; %s\n",
                             n_req, nf, done - T, T, T0, rows.c_str(), start, how, fwd_in, done - T == start ? "yes" : "no",
                             nf_retried ? "the re-run of the chunk is non-finite too (deterministic)" : "re-running the chunk once");
+                    if (r.nf_probe && T > 8) {
+                        HCK(hipMemcpy(h_nfp.data(), r.d_nfp, h_nfp.size() * sizeof(int), hipMemcpyDeviceToHost));
+                        static const char* stn[3] = {"engram", "attn", "mlp"};
+                        std::string st;
+                        int shown = 0;
+                        for (size_t k = 0; k < h_nfp.size() && shown < 6; ++k)
+                            if (h_nfp[k]) {
+                                st += (st.empty() ? "" : ", ") + std::string("L") + std::to_string(k / 3) + "." + stn[k % 3] + "=" + std::to_string(h_nfp[k]);
+                                ++shown;
+                            }
+                        fprintf(stderr, "[nonfinite] request %ld: first non-finite stages (rows 0-15): %s; previous decode %s; Engram slots at request start: %s%s\n",
+                                n_req, st.empty() ? "none seen" : st.c_str(), prev_dec.c_str(), ep_state.c_str(), nf_nopf ? " (upfront prefetch off)" : "");
+                    }
                     if (nf_dump && !nf_retried) {
                         const std::string base = std::string(nf_dump) + "/nonfinite-" + std::to_string((long)time(nullptr)) + "-" + std::to_string(n_req);
                         FILE* f1 = fopen((base + ".prompt.tok").c_str(), "w");
@@ -728,6 +761,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (nonfinite) finish = "nonfinite";
         if (!reuse || has_images) fwd = 0;
         r.vis = nullptr;
+        prev_dec = std::string(spec_path ? "spec" : "plain") + " " + std::to_string(made) + " tokens, " + finish;
         const double decode_ms = (now_s() - t1) * 1000.0;
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
     }
