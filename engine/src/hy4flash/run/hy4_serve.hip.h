@@ -595,11 +595,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
         if (has_images && cc.ck_pos > start) cc.ck_pos = -1;  // no checkpoint is taken at this prompt's end; the old one is overwritten
-        // A resumed read of 1..8 tokens runs the T <= 8 decode path at a position BEHIND the live end, and its answer is wrong
-        // (greedy, thinking off: "regenerate" and "go back to an earlier prompt" both changed the first token; a rewind reading
-        // more than 8 tokens matched a fresh read). Until that path is fixed, a resumed read re-reads at least 16 tokens: the
-        // extra tokens are a short rewind inside the same KV (well within the SWA ring's rewind window).
-        static const int min_read = getenv("HY4_MIN_RESUME_READ") ? atoi(getenv("HY4_MIN_RESUME_READ")) : 16;
+        // HY4_MIN_RESUME_READ=N: a resumed read re-reads at least N tokens (default 0 = off). It was the stop-gap (16) for wrong
+        // answers after "regenerate" / "go back to an earlier prompt", which turned out to be the VRAM tier picking start = T0
+        // (a read of 0 tokens, sampled from stale logits), not the T <= 8 path; fixed in ConvCacheVram::best.
+        static const int min_read = getenv("HY4_MIN_RESUME_READ") ? atoi(getenv("HY4_MIN_RESUME_READ")) : 0;
         if (start > 0 && min_read > 0 && T0 - start < min_read) {
             const int s2 = std::max(0, T0 - min_read);
             if (s2 < start) {
@@ -607,6 +606,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 start = s2;
                 if (cc.ck_pos > start) cc.ck_pos = -1;
             }
+        }
+        if (start >= T0) {  // never: every tier caps at T0 - 1 (a read of 0 tokens would sample the previous request's logits)
+            fprintf(stderr, "[serve] request %ld: resume start %d >= prompt %d (%s); reading the last token again\n", (long)n_req, start, T0, how);
+            start = T0 - 1;
+            if (cc.ck_pos > start) cc.ck_pos = -1;
         }
         if (start == 0) how = "fresh";
         std::vector<int32_t> prev_tok;

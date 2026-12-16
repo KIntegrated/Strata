@@ -68,6 +68,7 @@ public:
         if (budget == 0 || want_slots < 1) return false;
         nl_ = r.c.n_layers;
         ring_ = r.ring;
+        window_ = r.c.window;
         row_b_ = mla_cache_bytes(1, r.kv_q8);   // must match the Runner's kcache rows (656 B q8 / 1152 B fp16)
         swa_.assign((size_t)nl_, 0);
         for (int l = 0; l < nl_; ++l) if (r.c.is_swa[l]) swa_[(size_t)(l >> 3)] |= (uint8_t)(1u << (l & 7));
@@ -142,7 +143,13 @@ public:
             // The parked toks include the previous reply (tok grows during decode), so a returning conversation's new
             // prompt matches only its first n tokens - same situation as the SSD cache's common/start_for. restore()
             // copies only the first `start` rows, so any long-enough common prefix is usable; pick the longest.
-            const int n = common(s.toks.data(), s.ntok, ids);
+            // Two limits, the same as the SSD tier's start_for (both were missing here, and each gave wrong answers):
+            // - at most T0 - 1: at least one prompt token must be read, or the first reply token is sampled from the logits the
+            //   previous request left behind ("go back to an earlier prompt" answered with the other conversation's next word);
+            // - the SWA layers get the set's ring, saved at ntok: a start more than ring - window - 32 tokens behind it would read
+            //   ring rows that later positions already overwrote.
+            const int n = std::min(common(s.toks.data(), s.ntok, ids), (int)ids.size() - 1);
+            if (s.ntok - n > ring_ - window_ - 32) continue;
             if (n >= 256 && n > p.start) { p.ent = (int)i; p.start = n; }
         }
         return p;
@@ -237,7 +244,7 @@ private:
     std::vector<VramSlot> sets_;
     std::vector<uint8_t> swa_;
     std::vector<int> devs_;
-    int nl_ = 0, ring_ = 0;
+    int nl_ = 0, ring_ = 0, window_ = 0;
 };
 
 }  // namespace hy4
