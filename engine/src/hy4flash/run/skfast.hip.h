@@ -101,15 +101,18 @@ __device__ __forceinline__ void pat_from_raw(uint32_t a, uint32_t b, uint32_t (&
         x |= (sp & 0x03030303u) << 4;
         y |= (sp & 0x0C0C0C0Cu) << 2;
     }
+    // fp16 pattern 0x6000 | (2q + 1) = 512 + q + 0.5 (spacing 0.5 in [512, 1024)): w_from_pat subtracts 512 + 2^(b-1) = 512 + H + 0.5
+    // once, giving q - H exactly (the old 0x6400 | q pattern needed two exact subtractions, -1024 then -H; same values, same bits)
+    x <<= 1;
+    y <<= 1;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) pat[i] = 0x64006400u | __builtin_amdgcn_perm(y, x, (uint32_t)i | 0x0C00u | ((uint32_t)(4 + i) << 16) | 0x0C000000u);
+    for (int i = 0; i < 4; ++i) pat[i] = 0x60016001u | __builtin_amdgcn_perm(y, x, (uint32_t)i | 0x0C00u | ((uint32_t)(4 + i) << 16) | 0x0C000000u);
 }
 template <int FMT>
 __device__ __forceinline__ void w_from_pat(const uint32_t (&pat)[4], uint32_t (&wp)[4]) {
-    const uint32_t mag = h2_splat(1024.0f);
-    const uint32_t hh = h2_splat(sk_half<FMT>());
+    const uint32_t mag = h2_splat(512.0f + sk_half<FMT>() + 0.5f);  // 512 + 2^(b-1): exact in fp16
 #pragma unroll
-    for (int i = 0; i < 4; ++i) wp[i] = h2_sub(h2_sub(pat[i], mag), hh);
+    for (int i = 0; i < 4; ++i) wp[i] = h2_sub(pat[i], mag);
 }
 
 template <int FMT>

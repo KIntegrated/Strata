@@ -192,17 +192,20 @@ __device__ __forceinline__ void row_dot(const uint8_t* rp, const uint4* xs, int 
     }
 }
 
-template <int MT>
+// FM: bit mask of the weight formats compiled in (0 = all). A kernel restricted to the formats the loaded experts use carries fewer code
+// paths and registers; the arithmetic of each format is unchanged.
+template <int FMT, int FM> constexpr bool fm_has() { return FM == 0 || (FM & (1 << FMT)) != 0; }
+template <int MT, int FM = 0>
 __device__ __forceinline__ void row_dot_sw(int code, const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT]) {
     switch (code) {
-        case FMT_S1_25: row_dot<FMT_S1_25, MT>(rp, xs, lane, acc); break;
-        case FMT_S1_5: row_dot<FMT_S1_5, MT>(rp, xs, lane, acc); break;
-        case FMT_S2: row_dot<FMT_S2, MT>(rp, xs, lane, acc); break;
-        case FMT_S3: row_dot<FMT_S3, MT>(rp, xs, lane, acc); break;
-        case FMT_S4: row_dot<FMT_S4, MT>(rp, xs, lane, acc); break;
-        case FMT_S5: row_dot<FMT_S5, MT>(rp, xs, lane, acc); break;
-        case FMT_S6: row_dot<FMT_S6, MT>(rp, xs, lane, acc); break;
-        case FMT_S8: row_dot<FMT_S8, MT>(rp, xs, lane, acc); break;
+        case FMT_S1_25: if constexpr (fm_has<FMT_S1_25, FM>()) row_dot<FMT_S1_25, MT>(rp, xs, lane, acc); break;
+        case FMT_S1_5: if constexpr (fm_has<FMT_S1_5, FM>()) row_dot<FMT_S1_5, MT>(rp, xs, lane, acc); break;
+        case FMT_S2: if constexpr (fm_has<FMT_S2, FM>()) row_dot<FMT_S2, MT>(rp, xs, lane, acc); break;
+        case FMT_S3: if constexpr (fm_has<FMT_S3, FM>()) row_dot<FMT_S3, MT>(rp, xs, lane, acc); break;
+        case FMT_S4: if constexpr (fm_has<FMT_S4, FM>()) row_dot<FMT_S4, MT>(rp, xs, lane, acc); break;
+        case FMT_S5: if constexpr (fm_has<FMT_S5, FM>()) row_dot<FMT_S5, MT>(rp, xs, lane, acc); break;
+        case FMT_S6: if constexpr (fm_has<FMT_S6, FM>()) row_dot<FMT_S6, MT>(rp, xs, lane, acc); break;
+        case FMT_S8: if constexpr (fm_has<FMT_S8, FM>()) row_dot<FMT_S8, MT>(rp, xs, lane, acc); break;
         default: break;
     }
 }
@@ -211,15 +214,15 @@ __device__ __forceinline__ int code_row_bytes(int code, int K) { return (K >> 8)
 
 // the per-token work of the decode kernels only covers the tokens this expert really has (n <= MTE <= MT): an expert that sees 1 token in a
 // verify window of 8 costs the same as in decode. Per token the arithmetic is the same as with MTE = MT (bit-identical results).
-template <int MTE>
+template <int MTE, int FM = 0>
 __device__ __forceinline__ void gu_dec_rows(const ExpertDev& ed, const uint8_t* body, int r, const uint4* xs, int lane, int n, int base, __half* h2) {
     const int rb = code_row_bytes(ed.gu_code, MOE_D);
     const uint8_t* gu = body + 3072;
     float ag[MTE], au[MTE];
 #pragma unroll
     for (int m = 0; m < MTE; ++m) { ag[m] = 0.f; au[m] = 0.f; }
-    row_dot_sw<MTE>(ed.gu_code, gu + (size_t)r * rb, xs, lane, ag);
-    row_dot_sw<MTE>(ed.gu_code, gu + (size_t)(MOE_D + r) * rb, xs, lane, au);
+    row_dot_sw<MTE, FM>(ed.gu_code, gu + (size_t)r * rb, xs, lane, ag);
+    row_dot_sw<MTE, FM>(ed.gu_code, gu + (size_t)(MOE_D + r) * rb, xs, lane, au);
     const float sq = __half2float(((const __half*)body)[r]);
 #pragma unroll
     for (int m = 0; m < MTE; ++m) {
@@ -234,7 +237,7 @@ __device__ __forceinline__ void gu_dec_rows(const ExpertDev& ed, const uint8_t* 
     }
 }
 
-template <int MTE>
+template <int MTE, int FM = 0>
 __device__ __forceinline__ void dn_dec_rows(const ExpertDev& ed, const uint8_t* dn, int r0, const uint4* xs, int lane, int n, int base, const int* pairs,
                                             const float* topk_w, float* y) {
     const int rb = code_row_bytes(ed.dn_code, MOE_D);
@@ -244,7 +247,7 @@ __device__ __forceinline__ void dn_dec_rows(const ExpertDev& ed, const uint8_t* 
         float a[MTE];
 #pragma unroll
         for (int m = 0; m < MTE; ++m) a[m] = 0.f;
-        row_dot_sw<MTE>(ed.dn_code, dn + (size_t)r * rb, xs, lane, a);
+        row_dot_sw<MTE, FM>(ed.dn_code, dn + (size_t)r * rb, xs, lane, a);
 #pragma unroll
         for (int m = 0; m < MTE; ++m) {
             float v = a[m];
@@ -261,7 +264,7 @@ __device__ __forceinline__ void dn_dec_rows(const ExpertDev& ed, const uint8_t* 
 template <int A, int B> struct cmin { static constexpr int v = A < B ? A : B; };
 
 // stage 1: gate/up + SwiGLU + /sq_xd_dn. grid = (192, min(512,P)); each wave = one (gate row r, up row 1536+r) pair
-template <int MT>
+template <int MT, int FM = 0>
 __global__ void __launch_bounds__(256) k_moe_gu_dec(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const __half* __restrict__ z,
                                                      const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
                                                      const int* __restrict__ active, const int* __restrict__ nact, __half* __restrict__ h2, const float* __restrict__ zf) {
@@ -269,7 +272,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_dec(const uint8_t* __restrict__ 
     const int e = active[blockIdx.y];
     const int n = cnt[e], base = off[e];
     __shared__ uint4 xs[MT * 192];
-    s125_lut_init();  // the S1.25 codebook (published by the barrier below)
+    if constexpr (fm_has<FMT_S1_25, FM>()) s125_lut_init();  // the S1.25 codebook (published by the barrier below)
     for (int i = threadIdx.x; i < MT * 192; i += 256) {
         const int m = i / 192, c = i - m * 192;
         uint4 v = make_uint4(0, 0, 0, 0);
@@ -290,15 +293,15 @@ __global__ void __launch_bounds__(256) k_moe_gu_dec(const uint8_t* __restrict__ 
     const int r = blockIdx.x * 8 + wave;
     const ExpertDev ed = ex[e];
     const uint8_t* body = sec4 + ed.body_off;
-    if (n <= 1) gu_dec_rows<1>(ed, body, r, xs, lane, n, base, h2);
-    else if (n <= 2) gu_dec_rows<cmin<2, MT>::v>(ed, body, r, xs, lane, n, base, h2);
-    else if (n <= 4) gu_dec_rows<cmin<4, MT>::v>(ed, body, r, xs, lane, n, base, h2);
-    else if (n <= 8) gu_dec_rows<cmin<8, MT>::v>(ed, body, r, xs, lane, n, base, h2);
-    else gu_dec_rows<MT>(ed, body, r, xs, lane, n, base, h2);
+    if (n <= 1) gu_dec_rows<1, FM>(ed, body, r, xs, lane, n, base, h2);
+    else if (n <= 2) gu_dec_rows<cmin<2, MT>::v, FM>(ed, body, r, xs, lane, n, base, h2);
+    else if (n <= 4) gu_dec_rows<cmin<4, MT>::v, FM>(ed, body, r, xs, lane, n, base, h2);
+    else if (n <= 8) gu_dec_rows<cmin<8, MT>::v, FM>(ed, body, r, xs, lane, n, base, h2);
+    else gu_dec_rows<MT, FM>(ed, body, r, xs, lane, n, base, h2);
 }
 
 // stage 2: down. grid = (96, min(512,P)); each wave = 2 output rows
-template <int MT>
+template <int MT, int FM = 0>
 __global__ void __launch_bounds__(256) k_moe_dn_dec(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
                                                      const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
                                                      const int* __restrict__ active, const int* __restrict__ nact, const __half* __restrict__ h2,
@@ -307,7 +310,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_dec(const uint8_t* __restrict__ 
     const int e = active[blockIdx.y];
     const int n = cnt[e], base = off[e];
     __shared__ uint4 xs[MT * 192];
-    s125_lut_init();
+    if constexpr (fm_has<FMT_S1_25, FM>()) s125_lut_init();
     for (int i = threadIdx.x; i < MT * 192; i += 256) {
         const int m = i / 192, c = i - m * 192;
         uint4 v = make_uint4(0, 0, 0, 0);
@@ -319,11 +322,11 @@ __global__ void __launch_bounds__(256) k_moe_dn_dec(const uint8_t* __restrict__ 
     const ExpertDev ed = ex[e];
     const uint8_t* dn = sec4 + ed.body_off + ed.dn_off;
     const int r0 = (blockIdx.x * 8 + wave) * 2;
-    if (n <= 1) dn_dec_rows<1>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else if (n <= 2) dn_dec_rows<cmin<2, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else if (n <= 4) dn_dec_rows<cmin<4, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else if (n <= 8) dn_dec_rows<cmin<8, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else dn_dec_rows<MT>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+    if (n <= 1) dn_dec_rows<1, FM>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+    else if (n <= 2) dn_dec_rows<cmin<2, MT>::v, FM>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+    else if (n <= 4) dn_dec_rows<cmin<4, MT>::v, FM>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+    else if (n <= 8) dn_dec_rows<cmin<8, MT>::v, FM>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+    else dn_dec_rows<MT, FM>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
 }
 
 // ---------------------------------------------------------------- one-token decode (M = 1) kernels, "slot record" path
@@ -582,8 +585,11 @@ __global__ void __launch_bounds__(256) k_moe_dn_dec1_wl(const uint8_t* __restric
 
 // The same kernels restricted to three weight formats (chosen on the host from the formats the loaded experts use): the full kernels
 // carry every format's code path and its register needs (108 / 124 VGPRs -> 2 waves per SIMD); each format's arithmetic is unchanged.
+#ifndef HY4_MOE_DEC1_WPE
+#define HY4_MOE_DEC1_WPE 4
+#endif
 template <int F0, int F1, int F2>
-__global__ void __launch_bounds__(256) k_moe_gu_dec1_wl3(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const __half* __restrict__ z,
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(HY4_MOE_DEC1_WPE))) k_moe_gu_dec1_wl3(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const __half* __restrict__ z,
                                                          const int* __restrict__ off, const int* __restrict__ pairs, const int* __restrict__ wl1, const int* __restrict__ n1,
                                                          __half* __restrict__ h2, const float* __restrict__ zf) {
     if ((int)blockIdx.y >= *n1) return;
@@ -604,7 +610,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_dec1_wl3(const uint8_t* __restri
     else gu1_fmt<F2>(gu, r, base, zv, xs, h2, sqx);
 }
 template <int F0, int F1, int F2>
-__global__ void __launch_bounds__(256) k_moe_dn_dec1_wl3(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(HY4_MOE_DEC1_WPE))) k_moe_dn_dec1_wl3(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
                                                          const int* __restrict__ off, const int* __restrict__ pairs, const int* __restrict__ wl1, const int* __restrict__ n1,
                                                          const __half* __restrict__ h2, float* __restrict__ y) {
     if ((int)blockIdx.y >= *n1) return;
@@ -2159,10 +2165,18 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         }
         if (M > 1) {
             const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
-#define HY4_DEC(MT)                                                                                                                                             \
-    hipLaunchKernelGGL((skd::k_moe_gu_dec<MT>), dim3(MOE_D / 8, em), dim3(256), 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2, w.h2, z_f32); \
-    hipLaunchKernelGGL((skd::k_moe_dn_dec<MT>), dim3(MOE_D / 16, em), dim3(256), 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2,   \
+            // the multi-token kernels restricted to the same formats as the one-token wl3 kernels when wl3 applies (HY4_MOE_DEC_FM=0: all formats)
+            static const bool dec_fm = !getenv("HY4_MOE_DEC_FM") || atoi(getenv("HY4_MOE_DEC_FM")) != 0;
+            const bool fm3 = wl3 && dec_fm;
+#define HY4_DEC_FM(MT, GF, DF)                                                                                                                                       \
+    hipLaunchKernelGGL((skd::k_moe_gu_dec<MT, GF>), dim3(MOE_D / 8, em), dim3(256), 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2, w.h2, z_f32); \
+    hipLaunchKernelGGL((skd::k_moe_dn_dec<MT, DF>), dim3(MOE_D / 16, em), dim3(256), 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2,   \
                        w.h2, w.y)
+#define HY4_DEC(MT)                          \
+    do {                                     \
+        if (fm3) { HY4_DEC_FM(MT, GU3, DN3); } \
+        else { HY4_DEC_FM(MT, 0, 0); }       \
+    } while (0)
             if (M <= 2) { HY4_DEC(2); }
             else if (M <= 4) { HY4_DEC(4); }
             else if (M <= 8) { HY4_DEC(8); }
@@ -2170,6 +2184,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             else { HY4_DEC(16); }
 #endif
 #undef HY4_DEC
+#undef HY4_DEC_FM
         }
     }
 #if !HY4_CUDA
