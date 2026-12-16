@@ -102,6 +102,8 @@ void mla_vup_dec(hipStream_t s, int fmt, const void* kv_b, const __half* ctx, co
 
 // 2. KV cache write.  kv_a: fp32 [M][576] (output of kv_a_proj_with_mqa: 512 latent | 64 pe). Writes cache slot (p0+t) % ring (ring = 0: slot = p0+t):
 //    cache[slot][0:512] = half(kv_a[t][0:512] * rsqrt(mean(kv_a[t][0:512]^2) + eps) * norm_w[c]);  cache[slot][512:576] = rope(kv_a[t][512:576], pos, theta).
+// the rope position offset of the current request (picture delta, 0 for text); the current device, synchronous
+void mla_set_rope_delta(int delta);
 void mla_write_kv(hipStream_t s, const float* kv_a, const float* norm_w, __half* cache, int cache_slots, int M, int p0, int ring, float theta, float eps, TreePos tp = {}, bool kv_q8 = false);
 void mla_write_kv_d(hipStream_t s, const float* kv_a, const float* norm_w, __half* cache, int cache_slots, int M, const int* p0_dev, int ring, float theta, float eps, const TreePos* tp_dev = nullptr, bool kv_q8 = false);
 

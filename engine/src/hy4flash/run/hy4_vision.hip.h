@@ -1122,6 +1122,11 @@ struct VisionCtx {
         pos = RopePos();
     }
     bool active() const { return !spans.empty(); }
+    // end (exclusive) of the last picture's run: from here on every position is index + delta on all three axes
+    int img_end() const { return spans.empty() ? 0 : spans.back().start + spans.back().n; }
+    // true when a step starting at p0 needs nothing but the rope shift by delta (no picture token, and the pooled index group the
+    // step may complete starts after the pictures too): the tree-verify and graph paths are then exact through the rope delta
+    bool shift_only(int p0) const { return !active() || (p0 / 4) * 4 >= img_end(); }
 
     // ids = the whole prompt, recs = its pictures in order. Encodes every picture (enc must be loaded) into d_rows.
     bool setup(VisionEncoder& enc, hipStream_t st, const std::vector<int32_t>& ids, const std::vector<ImageRec>& recs, int max_chunk, std::string& err) {

@@ -3739,7 +3739,7 @@ public:
 #ifdef STRATA_HY4_DISTRIBUTED
         cg_remote_hyb = (remote_experts != nullptr && hyb);
 #endif
-        if (cuda_graph_on && !cg_remote_hyb && T <= 8 && !dump && !prof && !prof2 && !(!is_tree && vis && vis->needs_fix(p0, T)))
+        if (cuda_graph_on && !cg_remote_hyb && T <= 8 && !dump && !prof && !prof2 && !(vis && !vis->shift_only(p0)))
             return forward_chunk_graph(tok_all, p0, T, err, tree);
 #endif
         HCK(hipMemcpyAsync(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4, hipMemcpyHostToDevice, st));

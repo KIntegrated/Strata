@@ -8,9 +8,19 @@
 namespace hy4 {
 namespace idx {
 
+// rope position offset of the current request (the picture delta; see g_mla_rope_delta in mla_attn.hip.cpp)
+static __device__ int g_idx_rope_delta = 0;
+inline void set_rope_delta(int delta) {
+#if HY4_CUDA
+    (void)cudaMemcpyToSymbol(g_idx_rope_delta, &delta, sizeof(int));
+#else
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(g_idx_rope_delta), &delta, sizeof(int));
+#endif
+}
+
 __device__ __forceinline__ void rope_pair_i(float x0, float x1, int pos, int i, float theta, float& o0, float& o1) {
     float freq = 1.0f / powf(theta, (float)(2 * i) / 64.0f);
-    float ang = (float)pos * freq;
+    float ang = (float)(pos + g_idx_rope_delta) * freq;
     float sn, cs;
     sincosf(ang, &sn, &cs);
     o0 = x0 * cs - x1 * sn;

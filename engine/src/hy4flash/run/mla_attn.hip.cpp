@@ -54,10 +54,16 @@ __device__ __forceinline__ float block_max(float v, float* red) {
     return r;
 }
 
+// Rope position offset of the current request (device global of this module, set by mla_set_rope_delta): after a picture every
+// token past the last picture ropes at index + delta on all three mrope axes, i.e. plain rope shifted by delta. Adding it here
+// makes the tree-verify, graph and decode paths right without the picture-aware fix kernels (which recompute the prompt's own
+// rows from the position table, independent of this value).
+__device__ int g_mla_rope_delta = 0;
+
 // interleaved rope of pair i (dims 2i, 2i+1) of a 64-dim slice, float32 like the torch reference
 __device__ __forceinline__ void rope_pair(float x0, float x1, int pos, int i, float theta, float& o0, float& o1) {
     float freq = 1.0f / powf(theta, (float)(2 * i) / 64.0f);
-    float ang = (float)pos * freq;
+    float ang = (float)(pos + g_mla_rope_delta) * freq;
     float sn, cs;
     sincosf(ang, &sn, &cs);
     o0 = x0 * cs - x1 * sn;
@@ -3120,6 +3126,15 @@ static void launch_vup_dec(hipStream_t s, const void* kvb, const __half* ctx, co
     else hipLaunchKernelGGL((k_vup_dec<FMT, 8, RW>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
 }
 }  // namespace
+
+void mla_set_rope_delta(int delta) {
+#if HY4_CUDA
+    const cudaError_t e = cudaMemcpyToSymbol(g_mla_rope_delta, &delta, sizeof(int));
+#else
+    const hipError_t e = hipMemcpyToSymbol(HIP_SYMBOL(g_mla_rope_delta), &delta, sizeof(int));
+#endif
+    if (e != 0) fprintf(stderr, "[mla] setting the rope delta failed (%d)\n", (int)e);
+}
 
 size_t mla_workspace_bytes(int M, int NH, int max_keys) {
     const int S = choose_splits(M, NH, max_keys);

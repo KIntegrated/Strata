@@ -433,6 +433,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     if (nf_dump && !*nf_dump) nf_dump = nullptr;
     bool nonfinite_prompt = false;
     long n_req = 0;
+    int rope_delta = 0;  // the rope position offset set on the device (mla_set_rope_delta / idx::set_rope_delta)
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : (ccv.on ? ccv.parked() : -1));
     proto("READY %d stop", max_ctx);
@@ -454,6 +455,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // HY4-VISION (protocol 1.6b): image=<path> keys, one per image-pad token of the ids. Decode + resize the pictures (CPU), expand each pad to its run, tell serve with IMG lines.
         r.vis = nullptr;
         vctx.release();
+        if (rope_delta != 0) {  // back to text positions (index); the picture request below sets its own delta again
+            rope_delta = 0;
+            mla_set_rope_delta(0);
+            idx::set_rope_delta(0);
+        }
         const bool has_images = !q.images.empty();
         req_pics.clear();
         const double t_req = now_s();
@@ -521,6 +527,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
             HCK(hipMemGetInfo(&vf, &vt));
             if (venc.cpu_mode || vt < ((size_t)15 << 30) || vf < ((size_t)4 << 30)) venc.unload();
             r.vis = &vctx;
+            // every rope after the pictures is index + delta: the plain rope kernels add it (tree verify, graphs, the drafter),
+            // the picture-aware fix kernels overwrite the prompt's own rows from the position table
+            rope_delta = vctx.pos.delta;
+            mla_set_rope_delta(rope_delta);
+            idx::set_rope_delta(rope_delta);
         }
         // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), parked SSD sequence, or a VRAM slot
         int start = 0;
@@ -775,9 +786,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // the logits of the last prompt position are on the device now
         const bool greedy_fast = q.s.greedy() && !q.s.penalties();
         bool first = true;
-        // HY4-VISION: the speculative tree-verify steps rope at p0 + depth and skip the picture-aware positions (vis->fix_q/fix_k are
-        // non-tree only), so a picture request decodes plain: positions stay index + delta for every generated token
-        const bool spec_path = use_spec && limit > 0 && !(has_images && vctx.needs_fix(T0, 1));
+        // HY4-VISION: the tree-verify steps rope at p0 + depth + delta (the rope delta above), exact once past the last picture; a
+        // prompt that ends within 4 tokens of a picture (its first pooled group would hold picture rows) decodes plain
+        const bool spec_path = use_spec && limit > 0 && !(has_images && !vctx.shift_only(T0));
         if (spec_path) {
             // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted
             std::string fin, e2;
