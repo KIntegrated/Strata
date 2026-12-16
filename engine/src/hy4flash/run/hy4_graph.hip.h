@@ -1117,6 +1117,12 @@ public:
         char* mb = nullptr;
         int64_t* mb_ctr0 = nullptr;
         int64_t* mb_ctrp = nullptr;
+        // the mailbox's receive buffers on the peer (MB_TMAX rows). NOT z_h / idx / w: those are filled by GPU 0's DMA pushes in prefill,
+        // and rows the peer's own kernel had written there stayed dirty in its L2 - written back after the next push landed, they replaced
+        // rows 0..M-1 of the first prefill chunk after a decode step of M tokens with that step's inputs (the transient prefill NaN)
+        __half* mz_h = nullptr;
+        int32_t* midx = nullptr;
+        float* mw = nullptr;
         int* d_nfp = nullptr;  // HY4_NF_PROBE on the peer: [41 MoE layers][4] non-finite z / bad idx / non-finite w / non-finite zout, rows 0-15
     };
     std::vector<PeerRun> peer_runs;
@@ -1145,6 +1151,9 @@ public:
             if (pr.st0) { (void)hipStreamDestroy(pr.st0); pr.st0 = nullptr; }
             if (pr.d_zpeer0) { (void)hipFree(pr.d_zpeer0); pr.d_zpeer0 = nullptr; }
             if (pr.mb) { (void)hipHostFree(pr.mb); pr.mb = nullptr; }
+            if (pr.mz_h) { (void)hipFree(pr.mz_h); pr.mz_h = nullptr; }
+            if (pr.midx) { (void)hipFree(pr.midx); pr.midx = nullptr; }
+            if (pr.mw) { (void)hipFree(pr.mw); pr.mw = nullptr; }
             if (pr.mb_ctr0) { (void)hipFree(pr.mb_ctr0); pr.mb_ctr0 = nullptr; }
             if (pr.h_z) { (void)hipHostFree(pr.h_z); pr.h_z = nullptr; }
             if (pr.h_idx) { (void)hipHostFree(pr.h_idx); pr.h_idx = nullptr; }
@@ -1743,6 +1752,9 @@ public:
 #if HY4_MBOX
                 HCK(hipMalloc((void**)&pr.mb_ctrp, 256));
                 HCK(hipMemset(pr.mb_ctrp, 0, 256));
+                HCK(hipMalloc((void**)&pr.mz_h, (size_t)mbox::MB_TMAX * 1536 * 2));
+                HCK(hipMalloc((void**)&pr.midx, (size_t)mbox::MB_TMAX * 16 * 4));
+                HCK(hipMalloc((void**)&pr.mw, (size_t)mbox::MB_TMAX * 16 * 4));
 #endif
                 HCK(hipSetDevice(g.primary_gpu));
 #if HY4_MBOX
@@ -3427,10 +3439,14 @@ public:
                 const bool mb = mb_use(T);
                 if (mb) {
                     const int nu = T * 200;  // 16-byte units of z + idx + w
-                    hipLaunchKernelGGL(mbox::k_mb_recv_in, dim3((nu + 255) / 256), dim3(256), 0, pr.st, pr.mb, pr.mb_ctrp, pr.z_h, pr.idx, pr.w, T);
+                    hipLaunchKernelGGL(mbox::k_mb_recv_in, dim3((nu + 255) / 256), dim3(256), 0, pr.st, pr.mb, pr.mb_ctrp, pr.mz_h, pr.midx, pr.mw, T);
                 }
+                const bool mbuf = mb && pr.mz_h;
+#else
+                const bool mbuf = false;
 #endif
-                moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, pr.z_h, pr.idx, pr.w, pr.zout, T, pr.moe_ws);
+                moe_experts(pr.st, g.peers[pr.peer_idx].d_sec4, pr.d_experts + (size_t)(il - 1) * 512, mbuf ? pr.mz_h : pr.z_h, mbuf ? pr.midx : pr.idx,
+                            mbuf ? pr.mw : pr.w, pr.zout, T, pr.moe_ws);
 #if HY4_MBOX
                 if (mb) hipLaunchKernelGGL(mbox::k_mb_send_out, dim3(1), dim3(256), 0, pr.st, pr.mb, pr.mb_ctrp, (const float*)pr.zout, T);
 #endif
