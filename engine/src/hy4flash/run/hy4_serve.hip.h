@@ -17,6 +17,7 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
@@ -403,6 +404,29 @@ inline int hy4_serve_main(const ServeOpts& o) {
     // HY4_NF_NOPF=1: no upfront Engram prefetch of a prompt's first chunk (its rows are fetched synchronously at layer 1) - A/B for the transient NaN
     const bool nf_nopf = getenv("HY4_NF_NOPF") && atoi(getenv("HY4_NF_NOPF")) != 0;
     std::string prev_dec = "none";  // how the previous request decoded (for the non-finite diagnostic)
+    // Pictures in the live sequence: (index of the picture's first image-pad token, fingerprint of its resized pixels). The KV of a
+    // prefix is reusable across picture requests when the token ids AND the pictures inside it are the same; positions are causal
+    // (a token's (t, h, w) depends only on what precedes it), so the cached keys of a matching prefix are exactly what a fresh read
+    // would write. Restores from parked sets stay off for picture prompts (the parked sets do not record the pictures), and a live
+    // sequence with pictures is never parked.
+    std::vector<std::pair<int, uint64_t>> live_pics, req_pics;
+    auto pic_fp = [](const ImageRec& rc) {
+        uint64_t hsh = 1469598103934665603ull;
+        auto mix = [&](const void* d, size_t n) { const uint8_t* b = (const uint8_t*)d; for (size_t i = 0; i < n; ++i) { hsh ^= b[i]; hsh *= 1099511628211ull; } };
+        mix(&rc.w, sizeof rc.w);
+        mix(&rc.h, sizeof rc.h);
+        mix(rc.rgb.data(), rc.rgb.size());
+        return hsh;
+    };
+    // the first index where the pictures of two sequences differ (INT_MAX when they agree everywhere)
+    auto pic_limit = [](const std::vector<std::pair<int, uint64_t>>& a, const std::vector<std::pair<int, uint64_t>>& b) {
+        const size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i)
+            if (a[i] != b[i]) return std::min(a[i].first, b[i].first);
+        if (a.size() > n) return a[n].first;
+        if (b.size() > n) return b[n].first;
+        return INT_MAX;
+    };
     const char* nf_dump = getenv("HY4_NF_DUMP");
     if (nf_dump && !*nf_dump) nf_dump = nullptr;
     bool nonfinite_prompt = false;
@@ -429,6 +453,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         r.vis = nullptr;
         vctx.release();
         const bool has_images = !q.images.empty();
+        req_pics.clear();
         const double t_req = now_s();
         std::vector<ImageRec> recs;
         if (has_images) {
@@ -452,6 +477,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 continue;
             }
             q.ids.swap(ex);
+            req_pics.clear();
+            for (int i = 0, k = 0; i < (int)q.ids.size() && k < (int)recs.size(); ++i)
+                if (q.ids[i] == (int32_t)VitCfg().image_token && (i == 0 || q.ids[i - 1] != (int32_t)VitCfg().image_token)) req_pics.emplace_back(i, pic_fp(recs[k++]));
             for (size_t i = 0; i < recs.size(); ++i) proto("IMG %zu %d", i + 1, image_token_count(recs[i].h, recs[i].w));
         } else if (std::find(q.ids.begin(), q.ids.end(), (int32_t)VitCfg().image_token) != q.ids.end()) {
             proto("ERR image: 0 files for %d image placeholders", (int)std::count(q.ids.begin(), q.ids.end(), (int32_t)VitCfg().image_token));
@@ -497,12 +525,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
         bool from_ck = false;
         const char* how = "fresh";  // where the KV of positions < start came from (for the non-finite diagnostic)
         const int fwd_in = fwd;
-        if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
-            const int n = ConvCache::common(tok.data(), fwd, q.ids);
+        if (reuse && fwd > 0 && (int)tok.size() >= fwd) {
+            int n = ConvCache::common(tok.data(), fwd, q.ids);
+            const int pl = pic_limit(live_pics, req_pics);  // the KV is the same only up to the first picture that differs
+            if (pl < n) n = pl;
             if (n == fwd && fwd < T0) { start = fwd; how = "extend"; }
             else if (cc.on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
-                const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
+                const bool ck_ok = !has_images && live_pics.empty();  // the prompt-end ring checkpoint is not taken for picture prompts
+                const int s_ck = (ck_ok && cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
                 if (s_live > 0 && s_live >= s_ck) { start = s_live; how = "rewind"; }
                 else if (s_ck > 0) {
                     start = s_ck;
@@ -539,9 +570,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 fprintf(stderr, "[convcache-vram] restore failed; falling through\n");
             }
         }
-        if (ccv.on && dirty && fwd >= 1024 && (pv.ent < 0 || start <= 0))
+        if (ccv.on && dirty && fwd >= 1024 && live_pics.empty() && (pv.ent < 0 || start <= 0))
             ccv.park(r, tok, fwd);                       // park the outgoing sequence, but never over the restored set
-        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.ent >= 0 || !same_conv)) {
+        if (cc.on && dirty && fwd >= cc.min_tokens && live_pics.empty() && (pk.ent >= 0 || !same_conv)) {
             cc.park(r, tok, fwd);
             dirty = false;
         }
@@ -561,6 +592,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
         }
         if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
+        if (has_images && cc.ck_pos > start) cc.ck_pos = -1;  // no checkpoint is taken at this prompt's end; the old one is overwritten
         if (start == 0) how = "fresh";
         std::vector<int32_t> prev_tok;
         if (nf_dump) prev_tok.assign(tok.begin(), tok.begin() + std::min((size_t)std::max(fwd_in, 0), tok.size()));
@@ -759,15 +791,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
             return 1;
         }
         if (nonfinite) finish = "nonfinite";
-        if (!reuse || has_images) fwd = 0;
+        if (!reuse) fwd = 0;
+        live_pics = req_pics;
         r.vis = nullptr;
         prev_dec = std::string(spec_path ? "spec" : "plain") + " " + std::to_string(made) + " tokens, " + finish;
         const double decode_ms = (now_s() - t1) * 1000.0;
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
     }
-    if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
-    if (ccv.on && dirty && fwd >= 1024) ccv.park(r, tok, fwd);   // end-of-loop park: the conversation just served
-    if (ccv.on && dirty && fwd >= 1024) ccv.park(r, tok, fwd);
+    if (cc.on && dirty && fwd >= cc.min_tokens && live_pics.empty()) cc.park(r, tok, fwd);
+    if (ccv.on && dirty && fwd >= 1024 && live_pics.empty()) ccv.park(r, tok, fwd);   // end-of-loop park: the conversation just served
     HCK(hipDeviceSynchronize());
     return 0;
 }
