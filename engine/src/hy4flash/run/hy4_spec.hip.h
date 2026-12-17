@@ -249,6 +249,17 @@ public:
         int made = 0;
         finish = "length";
         err.clear();
+        // A new request starts with a fresh back-off state (P = 8, empty window). The server keeps one Spec for its
+        // lifetime, and without this P doubles across requests (8 -> 256) and long-lived servers drift into mostly forced-plain
+        // decoding (identical outputs ran at 47-77 tok/s). The timing / calibration state (tp, tv, cn/cy) is kept: it describes the
+        // machine, not the request. A request with bad drafts still backs off within itself. HY4_SPEC_RESET=0: the old behaviour.
+        static const int reset_env = getenv("HY4_SPEC_RESET") ? atoi(getenv("HY4_SPEC_RESET")) : 1;
+        if (reset_env && tp > 0) {
+            P = 8;
+            plain_left = 0;
+            probing = false;
+            win.clear();
+        }
         const bool prob_mode = samp != nullptr && (!samp->greedy() || samp->penalties());
         std::mt19937_64 local_rng(samp && samp->seed ? samp->seed : 0x57A7A123456789ABull);
         if (prob_mode && !rng) rng = &local_rng;
