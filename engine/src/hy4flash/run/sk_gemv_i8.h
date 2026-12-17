@@ -105,8 +105,13 @@ template <int MT> constexpr int kc_default() { return (4096 / MT) < 512 ? 512 : 
 #define HY4_GI8_U 0
 #endif
 // (MI50 sweep, all M and formats: only one-token S6 gains - 2 super-blocks ahead; M >= 2 and S8 got slower with more registers)
+// L16 layout (verify windows M >= 3 only, see use_l16; HY4_GI8_L16=0 turns it off): a lane takes 16 weights (two 8-weight units of the same 64-group, so one weight scale and one
+// X scale) of a super-block and a half-wave two super-blocks at once: per token 4 sdot4 + 1 cvt + 1 mul + 1 fma per 16 weights instead
+// of 2 x (2 sdot4 + 3), which is what bounds M >= 2 (verify windows). The integer sums are exact, only the float accumulation order
+// differs (rel rms <= 2e-7), so from M = 3 on a token's result is no longer bitwise equal to its M = 1 result (it is the same for
+// every M >= 3). Plain decode and M = 2 keep the old bits.
 template <int FMT, int MT, int RW> constexpr int gi8_unroll() { return HY4_GI8_U > 0 ? HY4_GI8_U : (FMT == FMT_S6 && MT == 1) ? 2 : 1; }
-template <int FMT, int MT, int RW, int KC>
+template <int FMT, int MT, int RW, int KC, bool L16>
 __device__ __forceinline__ void gi8_body(const uint8_t* __restrict__ W, int N, int K, const uint4* __restrict__ Xq, float* __restrict__ Y, int M, int ks,
                                          int bidx) {
     constexpr int SB = sk_sb_bytes(FMT);
@@ -140,6 +145,35 @@ __device__ __forceinline__ void gi8_body(const uint8_t* __restrict__ W, int N, i
         // before their arithmetic (more loads in flight per wave); the arithmetic stays in the same order, so the bits do not change.
         int s = kp - (sb0 % ks);
         if (s < 0) s += ks;
+        if constexpr (L16) {
+            const int hl = lane >> 4, li = lane & 15;  // lane half -> which super-block of the pair, li -> units 2li, 2li+1
+            for (; s < nsbc; s += 2 * ks) {
+                const int sl = s + hl * ks;
+                const bool val = sl < nsbc;
+                const int sc = val ? sl : s;
+                int we0[RW], wo0[RW], we1[RW], wo1[RW];
+                float ef[RW];
+#pragma unroll
+                for (int r = 0; r < RW; ++r) {
+                    const uint8_t* blk = rp[r] + (size_t)(sb0 + sc) * SB;
+                    ef[r] = val ? sk_eff<FMT>(blk, li >> 2) * FH : 0.0f;
+                    w_eo<FMT>(blk + 6, 2 * li, we0[r], wo0[r]);
+                    w_eo<FMT>(blk + 6, 2 * li + 1, we1[r], wo1[r]);
+                }
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const uint4 x0 = xs[m * (KC / 8) + sc * 32 + 2 * li];
+                    const uint4 x1 = xs[m * (KC / 8) + sc * 32 + 2 * li + 1];
+                    const int c0 = CNEG * ((int)x0.z + (int)x1.z);
+                    const float dx = __uint_as_float(x0.w);  // both units are in the same 64-group: the same scale
+#pragma unroll
+                    for (int r = 0; r < RW; ++r) {
+                        const int id = sdot4_i32(we0[r], (int)x0.x, sdot4_i32(wo0[r], (int)x0.y, sdot4_i32(we1[r], (int)x1.x, sdot4_i32(wo1[r], (int)x1.y, c0))));
+                        acc[r][m] = fmaf((float)id, ef[r] * dx, acc[r][m]);
+                    }
+                }
+            }
+        } else {
         constexpr int U = gi8_unroll<FMT, MT, RW>();
         for (; s + (U - 1) * ks < nsbc; s += U * ks) {
             int we[U][RW], wo[U][RW];
@@ -189,6 +223,7 @@ __device__ __forceinline__ void gi8_body(const uint8_t* __restrict__ W, int N, i
                 }
             }
         }
+        }
         __syncthreads();
     }
 #pragma unroll
@@ -227,13 +262,13 @@ __device__ __forceinline__ void gi8_body(const uint8_t* __restrict__ W, int N, i
     }
 }
 
-template <int FMT, int MT, int RW, int KC = kc_default<MT>()>
+template <int FMT, int MT, int RW, int KC = kc_default<MT>(), bool L16 = false>
 __global__ void __launch_bounds__(256) k_gi8(const uint8_t* __restrict__ W, int N, int K, const uint4* __restrict__ Xq, float* __restrict__ Y, int M, int ks) {
-    gi8_body<FMT, MT, RW, KC>(W, N, K, Xq, Y, M, ks, blockIdx.x);
+    gi8_body<FMT, MT, RW, KC, L16>(W, N, K, Xq, Y, M, ks, blockIdx.x);
 }
 
 // several GEMVs on the same activations: job j takes ceil(N_j / rows per block) consecutive blocks (rows per block = 8 / ks * RW)
-template <int FMT, int MT, int RW, int KC = kc_default<MT>()>
+template <int FMT, int MT, int RW, int KC = kc_default<MT>(), bool L16 = false>
 __global__ void __launch_bounds__(256) k_gi8_multi(const LinJob* __restrict__ jobs, int njobs, int K, const uint4* __restrict__ Xq, int M, int ks) {
     const int rpb = (8 / ks) * RW;
     int j = 0, b0 = 0;
@@ -245,7 +280,7 @@ __global__ void __launch_bounds__(256) k_gi8_multi(const LinJob* __restrict__ jo
     }
     const LinJob jb = jobs[j];
     if (((int)blockIdx.x - b0) * rpb >= jb.N) return;  // past the last job (the grid is an upper bound); uniform per block, before any barrier
-    gi8_body<FMT, MT, RW, KC>(jb.W, jb.N, K, Xq, jb.Y, M, ks, (int)blockIdx.x - b0);
+    gi8_body<FMT, MT, RW, KC, L16>(jb.W, jb.N, K, Xq, jb.Y, M, ks, (int)blockIdx.x - b0);
 }
 
 // ---- host side
@@ -304,11 +339,21 @@ inline const uint4* quantize_x(hipStream_t s, const __half* X, int M, int K) {
     return xq;
 }
 
+// the L16 layout where it wins on MI50 (gi8c sweep, M = 1..16): S4..S6, no K split, K >= 3072, M >= 3 (MT >= 4). o_proj S6
+// [3072,16384] M=8 244 -> 191 us, [24576,3072] 292 -> 258, M = 3..8 -13..-25 %; M = 1 +5..11 % and M = 2 mixed -> old layout there.
+// S8 and the split-K / short-K shapes lose.
+inline bool use_l16(int fmt, int ks, int K, int MT) {
+    static const int on = getenv("HY4_GI8_L16") ? atoi(getenv("HY4_GI8_L16")) : 1;
+    return on && MT >= 3 && fmt != FMT_S8 && ks == 1 && K >= 3072;
+}
 template <int FMT, int MT, int RW, int KC>
 inline void launch_one(hipStream_t s, const void* W, int N, int K, const uint4* xq, float* Y, int M) {
     const int ks = choose_ks(N, K);
     const int rpb = (8 / ks) * RW;
-    hipLaunchKernelGGL((k_gi8<FMT, MT, RW, KC>), dim3((N + rpb - 1) / rpb), dim3(256), 0, s, (const uint8_t*)W, N, K, xq, Y, M, ks);
+    if (use_l16(FMT, ks, K, MT))
+        hipLaunchKernelGGL((k_gi8<FMT, MT, RW, KC, true>), dim3((N + rpb - 1) / rpb), dim3(256), 0, s, (const uint8_t*)W, N, K, xq, Y, M, ks);
+    else
+        hipLaunchKernelGGL((k_gi8<FMT, MT, RW, KC, false>), dim3((N + rpb - 1) / rpb), dim3(256), 0, s, (const uint8_t*)W, N, K, xq, Y, M, ks);
 }
 // rows per half-wave and LDS chunk per M from the MI50 sweep; neither changes the arithmetic, so they may follow M
 template <int FMT>
@@ -349,7 +394,10 @@ inline void launch_multi(hipStream_t s, const LinMulti& d, const uint4* xq, int 
     const int ks = choose_ks(total_n, d.K);
     const int rpb = (8 / ks) * RW;
     const int nb = total_n / rpb + d.njobs;  // >= sum over jobs of ceil(N_j / rpb); surplus blocks exit at once
-    hipLaunchKernelGGL((k_gi8_multi<FMT, MT, RW, KC>), dim3(nb), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, xq, M, ks);
+    if (use_l16(FMT, ks, d.K, MT))
+        hipLaunchKernelGGL((k_gi8_multi<FMT, MT, RW, KC, true>), dim3(nb), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, xq, M, ks);
+    else
+        hipLaunchKernelGGL((k_gi8_multi<FMT, MT, RW, KC, false>), dim3(nb), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, xq, M, ks);
 }
 template <int FMT>
 inline void multi_by_m(hipStream_t s, const LinMulti& d, const uint4* xq, int M) {
