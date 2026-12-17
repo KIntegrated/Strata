@@ -2482,7 +2482,8 @@ public:
                     uint8_t* d = nullptr;
                     if (hipMalloc((void**)&d, by) != hipSuccess) { (void)hipGetLastError(); ok = false; break; }
                     q.w[name] = d;
-                    HCK(hipMemcpyPeer(d, pr.dev, tw(name), g.primary_gpu, by));
+                    // pushed from GPU 0 on its own stream (a synchronous hipMemcpyPeer hung under rocprofv3's kernel trace)
+                    HCK(hipMemcpyPeerAsync(d, pr.dev, tw(name), g.primary_gpu, by, pr.st0 ? pr.st0 : pr.st));
                 }
             }
             q.in_h = (__half*)pal(rows_in * HID * 2);
@@ -2507,6 +2508,7 @@ public:
             }
             HCK(hipDeviceSynchronize());
             HCK(hipSetDevice(g.primary_gpu));
+            if (pr.st0) HCK(hipStreamSynchronize(pr.st0));
             if (ok) {
                 if (hipMalloc((void**)&q.d_out0, n * HID * 4) != hipSuccess || hipMalloc((void**)&q.d_kv0, mla_cache_bytes((int)n, kv_q8)) != hipSuccess) {
                     (void)hipGetLastError();
