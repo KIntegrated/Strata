@@ -124,6 +124,23 @@ __global__ void k_nf_probe_idx(const int32_t* __restrict__ idx, int k, int* __re
     if (c) atomicAdd(out, c);
 }
 
+#if !HY4_CUDA
+namespace skd { namespace rdna2 { namespace pq { inline bool pq_scratch_reserve(size_t bytes); } } }  // sk_rdna2_pq.h (same TU: hy4_main)
+#endif
+// HY4_PF_SP: GPU 0 puts the peers' rows into place with its own kernels (a buffer is never both DMA-filled from another card
+// and written by its own card's kernels - the transient-NaN lesson, d793a790f)
+__global__ void k_sp_copy_u4(const uint4* __restrict__ src, uint4* __restrict__ dst, size_t n) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) dst[i] = src[i];
+}
+// KV rows (row_u4 x 16 bytes each) of positions pos0 .. pos0 + n - 1 into the ring slots pos % ring
+__global__ void k_sp_kv_rows(const uint4* __restrict__ src, uint8_t* __restrict__ cache, int n, int pos0, int ring, int row_u4) {
+    const int r = blockIdx.x;
+    if (r >= n) return;
+    uint4* d = reinterpret_cast<uint4*>(cache + (size_t)((pos0 + r) % ring) * row_u4 * 16);
+    const uint4* sp = src + (size_t)r * row_u4;
+    for (int i = threadIdx.x; i < row_u4; i += blockDim.x) d[i] = sp[i];
+}
+
 struct EngramDev {  // per module, gathered at init
     float* lnw = nullptr;      // [16][96]
     float* kvb = nullptr;      // [5][3072]
@@ -1142,6 +1159,7 @@ public:
         return false;
     }
     void destroy_peer_runs() {
+        sp_free();
 #if HY4_CUDA || HY4_HIP_PEERS
         for (auto& pr : peer_runs) {
             HCK(hipSetDevice(g.primary_gpu));
@@ -1776,6 +1794,7 @@ public:
                 skd::moe_has_cpu() = 1;  // zero w.y on every GPU so partial sums add cleanly
                 fprintf(stderr, "[runner] multi-GPU expert-parallel active across %zu GPUs (p2p=%d/%zu, bounce=%zu)\n",
                         1 + peer_runs.size(), p2p_cnt, peer_runs.size(), peer_runs.size() - (size_t)p2p_cnt);
+                sp_init();
             }
         }
 #endif
@@ -2326,13 +2345,14 @@ public:
     }
 
     void dequant_kvb_layer(int il) {
-        const int NH = heads(il);
         const std::string nm = L(il) + ".self_attn.kv_b_proj.weight";
-        const TInfo& t = ti(nm);
-        const uint8_t* W = (const uint8_t*)tw(nm);
+        dequant_kvb(st, ti(nm).fmt, (const uint8_t*)tw(nm), wk_layer, wv_layer, heads(il));
+    }
+    // kv_b of one layer -> the prefill absorb (wk) and v-up (wv) fp16 matrices; any device (the stream's)
+    static void dequant_kvb(hipStream_t st, int fmt, const uint8_t* W, __half* wk_layer, __half* wv_layer, int NH) {
 #if !HY4_CUDA
         dim3 gk(NH * 6, 16), gv(NH * 256), blk(256);
-        switch (t.fmt) {
+        switch (fmt) {
             case FMT_S2: hipLaunchKernelGGL((k_dequant_wkt<FMT_S2>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S2>), gv, blk, 0, st, W, wv_layer, NH); break;
             case FMT_S3: hipLaunchKernelGGL((k_dequant_wkt<FMT_S3>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S3>), gv, blk, 0, st, W, wv_layer, NH); break;
             case FMT_S4: hipLaunchKernelGGL((k_dequant_wkt<FMT_S4>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S4>), gv, blk, 0, st, W, wv_layer, NH); break;
@@ -2342,7 +2362,7 @@ public:
         }
 #else
         dim3 grid(NH * 448), block(128);
-        switch (t.fmt) {
+        switch (fmt) {
             case FMT_S2: hipLaunchKernelGGL((k_split_kvb<FMT_S2>), grid, block, 0, st, W, wk_layer, wv_layer, NH); break;
             case FMT_S3: hipLaunchKernelGGL((k_split_kvb<FMT_S3>), grid, block, 0, st, W, wk_layer, wv_layer, NH); break;
             case FMT_S4: hipLaunchKernelGGL((k_split_kvb<FMT_S4>), grid, block, 0, st, W, wk_layer, wv_layer, NH); break;
@@ -2353,7 +2373,249 @@ public:
 #endif
     }
 
-    void attention_layer(int il, int p0, int T, const TreeSpec* tree = nullptr) {
+    // ---- SP attention (HY4_PF_SP=1, prefill): the peers run the SWA attention block for token slices of a chunk ----
+    // GPU 0 keeps slice 0 (its window reaches into the previous chunk's ring rows). Peer k gets the cur_h rows [s_k - 512, e_k):
+    // it computes kv_a for all of them (the window of its first query, so no peer needs another's rows) and q / absorb / gate /
+    // window attention / v-up / o_proj for [s_k, e_k), then pushes the o_proj rows (fp32) and its KV rows to GPU 0. Every row and
+    // every query is computed by the same kernels from the same inputs, so the chunk's result is the one-GPU result.
+    // DMA rule (the transient-NaN lesson): no buffer is both DMA-filled from another card and written by its own card's kernels;
+    // GPU 0 copies the pushed rows into F1 / the ring with k_sp_copy_u4 / k_sp_kv_rows.
+    struct SpPeer {
+        int dev = -1;
+        size_t pr = 0;  // index into peer_runs
+        std::map<std::string, uint8_t*> w;  // device copies of the SWA attention tensors
+        __half *in_h = nullptr, *qr = nullptr, *qa = nullptr, *o = nullptr, *cache = nullptr, *wk = nullptr, *wv = nullptr;
+        float *f1 = nullptr, *kva = nullptr, *f2 = nullptr, *gate = nullptr, *ctx = nullptr, *out = nullptr;
+        void* mws = nullptr;
+        size_t mws_bytes = 0;
+        int R = 0;                    // local ring slots
+        float* d_out0 = nullptr;      // on GPU 0: o_proj rows (DMA target)
+        uint8_t* d_kv0 = nullptr;     // on GPU 0: KV rows (DMA target)
+        hipEvent_t ev_in = nullptr;   // on GPU 0: this peer's input rows pushed
+        hipEvent_t ev_done = nullptr; // on the peer: results pushed
+        std::vector<void*> allocs;    // on the peer (freed in sp_free)
+    };
+    std::vector<SpPeer> sp_peers;
+    bool sp_on = false;
+    int sp_nmax = 0;                 // most rows of a peer slice
+    hipStream_t sp_ps = nullptr;     // on GPU 0: the push stream
+    hipEvent_t sp_ev_h = nullptr;    // on GPU 0: cur_h ready
+    long sp_chunks = 0;
+    static constexpr int SP_HALO = 512;
+    static const char* const* sp_names() {
+        static const char* const n[] = {".q_a_proj.weight", ".q_a_layernorm.weight", ".q_b_proj.weight", ".kv_a_proj_with_mqa.weight", ".kv_a_layernorm.weight",
+                                        ".kv_b_proj.weight", ".linear_gate.weight", ".o_proj.weight", ".learnable_sink_param", nullptr};
+        return n;
+    }
+    void sp_free_one(SpPeer& q) {
+        if (q.dev >= 0) (void)hipSetDevice(q.dev);
+        for (void* p : q.allocs) (void)hipFree(p);
+        for (auto& kv : q.w) (void)hipFree(kv.second);
+        if (q.ev_done) (void)hipEventDestroy(q.ev_done);
+        (void)hipSetDevice(g.primary_gpu);
+        if (q.d_out0) (void)hipFree(q.d_out0);
+        if (q.d_kv0) (void)hipFree(q.d_kv0);
+        if (q.ev_in) (void)hipEventDestroy(q.ev_in);
+        q = SpPeer();
+    }
+    void sp_free() {
+        for (SpPeer& q : sp_peers) sp_free_one(q);
+        sp_peers.clear();
+        if (sp_ps) (void)hipStreamDestroy(sp_ps);
+        if (sp_ev_h) (void)hipEventDestroy(sp_ev_h);
+        sp_ps = nullptr;
+        sp_ev_h = nullptr;
+        sp_on = false;
+    }
+    void sp_init() {
+#if !HY4_CUDA
+        static const int env = getenv("HY4_PF_SP") ? atoi(getenv("HY4_PF_SP")) : 0;
+        if (!env || peer_runs.empty() || dump || Tc < 2 * SP_HALO) return;
+        sp_nmax = ((Tc / 2 + 15) / 16) * 16 + 16;
+        size_t wbytes = 0;
+        for (int il = 0; il < c.n_layers; ++il)
+            if (c.is_swa[il])
+                for (const char* const* nm = sp_names(); *nm; ++nm) wbytes += ti(L(il) + ".self_attn" + *nm).bytes;
+        const size_t rows_in = (size_t)sp_nmax + SP_HALO;
+        const int R = (int)(((rows_in + 15) / 16) * 16);
+        MlaAttnArgs a;
+        a.M = sp_nmax;
+        a.NH = c.heads_swa;
+        a.p0 = 0;
+        a.mode = MLA_WINDOW;
+        a.window = c.window;
+        a.ring = R;
+        a.cache_slots = R;
+        a.kv_q8 = kv_q8;
+        const size_t mwsb = mla_workspace_bytes(a);
+        const size_t n = (size_t)sp_nmax;
+        const size_t bbytes = rows_in * HID * 2 + n * 1024 * 4 + n * 1024 * 2 + n * 16384 * 4 * 2 + rows_in * MLA_ROW * 4 + n * 64 * 576 * 2 + n * 16384 * 2 +
+                              n * 64 * 512 * 4 + n * HID * 4 + mla_cache_bytes(R, kv_q8) + (size_t)64 * 192 * 512 * 2 + (size_t)64 * 256 * 512 * 2 + mwsb;
+        const size_t pq_bytes = (size_t)16384 * 16384 + (size_t)16384 * 16384 / 16 + n * 16384 + n * 256 * 2 + (64u << 20);
+        for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
+            PeerRun& pr = peer_runs[pi];
+            if (!pr.can_p2p || !pr.st) continue;
+            HCK(hipSetDevice(pr.dev));
+            size_t fr = 0, tot = 0;
+            HCK(hipMemGetInfo(&fr, &tot));
+            const size_t need = wbytes + bbytes + pq_bytes + (512ull << 20);
+            if (fr < need) {
+                fprintf(stderr, "[sp] GPU %d: %.2f GiB free, needs %.2f GiB (weights %.2f) - not used\n", pr.dev, fr / 1073741824.0, need / 1073741824.0, wbytes / 1073741824.0);
+                continue;
+            }
+            SpPeer q;
+            q.dev = pr.dev;
+            q.pr = pi;
+            q.R = R;
+            bool ok = true;
+            auto pal = [&](size_t bytes) -> void* {
+                void* p = nullptr;
+                if (hipMalloc(&p, bytes) != hipSuccess) { (void)hipGetLastError(); ok = false; return nullptr; }
+                q.allocs.push_back(p);
+                return p;
+            };
+            for (int il = 0; il < c.n_layers && ok; ++il) {
+                if (!c.is_swa[il]) continue;
+                for (const char* const* nm = sp_names(); *nm && ok; ++nm) {
+                    const std::string name = L(il) + ".self_attn" + *nm;
+                    const size_t by = ti(name).bytes;
+                    uint8_t* d = nullptr;
+                    if (hipMalloc((void**)&d, by) != hipSuccess) { (void)hipGetLastError(); ok = false; break; }
+                    q.w[name] = d;
+                    HCK(hipMemcpyPeer(d, pr.dev, tw(name), g.primary_gpu, by));
+                }
+            }
+            q.in_h = (__half*)pal(rows_in * HID * 2);
+            q.f1 = (float*)pal(n * 1024 * 4);
+            q.qr = (__half*)pal(n * 1024 * 2);
+            q.f2 = (float*)pal(n * 16384 * 4);
+            q.gate = (float*)pal(n * 16384 * 4);
+            q.kva = (float*)pal(rows_in * MLA_ROW * 4);
+            q.qa = (__half*)pal(n * 64 * 576 * 2);
+            q.o = (__half*)pal(n * 16384 * 2);
+            q.ctx = (float*)pal(n * 64 * 512 * 4);
+            q.out = (float*)pal(n * HID * 4);
+            q.cache = (__half*)pal(mla_cache_bytes(R, kv_q8));
+            q.wk = (__half*)pal((size_t)64 * 192 * 512 * 2);
+            q.wv = (__half*)pal((size_t)64 * 256 * 512 * 2);
+            q.mws = pal(mwsb);
+            q.mws_bytes = mwsb;
+            if (ok) {
+                HCK(hipMemset(q.cache, 0, mla_cache_bytes(R, kv_q8)));  // stale rows the window loads but masks must be finite (P = 0 x row)
+                ok = skd::rdna2::pq::pq_scratch_reserve(pq_bytes);
+                if (ok) HCK(hipEventCreateWithFlags(&q.ev_done, hipEventDisableTiming));
+            }
+            HCK(hipDeviceSynchronize());
+            HCK(hipSetDevice(g.primary_gpu));
+            if (ok) {
+                if (hipMalloc((void**)&q.d_out0, n * HID * 4) != hipSuccess || hipMalloc((void**)&q.d_kv0, mla_cache_bytes((int)n, kv_q8)) != hipSuccess) {
+                    (void)hipGetLastError();
+                    ok = false;
+                } else {
+                    HCK(hipEventCreateWithFlags(&q.ev_in, hipEventDisableTiming));
+                }
+            }
+            if (!ok) {
+                fprintf(stderr, "[sp] GPU %d: allocation failed - not used\n", pr.dev);
+                sp_free_one(q);
+                continue;
+            }
+            sp_peers.push_back(std::move(q));
+        }
+        HCK(hipSetDevice(g.primary_gpu));
+        if (sp_peers.empty()) return;
+        HCK(hipStreamCreateWithFlags(&sp_ps, hipStreamNonBlocking));
+        HCK(hipEventCreateWithFlags(&sp_ev_h, hipEventDisableTiming));
+        sp_on = true;
+        fprintf(stderr, "[sp] SWA attention of prefill chunks split over GPU 0 + %zu peer(s): %.2f GiB weights + %.2f GiB buffers per peer, slices <= %d rows\n",
+                sp_peers.size(), wbytes / 1073741824.0, (bbytes + pq_bytes) / 1073741824.0, sp_nmax);
+#endif
+    }
+    // slice bounds (multiples of 16, every peer slice starts >= SP_HALO rows into the chunk); returns the slice count (1 = no split)
+    int sp_split(int il, int T, bool is_tree, int (&bnd)[8]) const {
+        if (!sp_on || !c.is_swa[il] || is_tree || capturing || dump || T < 2 * SP_HALO || (vis && vis->active())) return 1;
+        const int S = std::min(1 + (int)sp_peers.size(), T / SP_HALO);
+        if (S < 2) return 1;
+        bnd[0] = 0;
+        for (int k = 1; k < S; ++k) bnd[k] = (int)((int64_t)T * k / S) / 16 * 16;
+        bnd[S] = T;
+        for (int k = 1; k <= S; ++k)
+            if (bnd[k] - bnd[k - 1] > sp_nmax || bnd[k] < SP_HALO) return 1;
+        return S;
+    }
+    // push the slices and run the peers' part (call after hc_pre wrote cur_h for all T rows)
+    void sp_launch(int il, int p0, int S, const int (&bnd)[8]) {
+        const std::string pa = L(il) + ".self_attn";
+        const int NH = heads(il);
+        const float th = (float)theta(il);
+        HCK(hipEventRecord(sp_ev_h, st));
+        HCK(hipStreamWaitEvent(sp_ps, sp_ev_h, 0));
+        for (int k = 1; k < S; ++k) {
+            SpPeer& q = sp_peers[(size_t)k - 1];
+            const int lo = bnd[k] - SP_HALO, rows = bnd[k + 1] - lo;
+            HCK(hipMemcpyPeerAsync(q.in_h, q.dev, cur_h + (size_t)lo * HID, g.primary_gpu, (size_t)rows * HID * 2, sp_ps));
+            HCK(hipEventRecord(q.ev_in, sp_ps));
+        }
+        for (int k = 1; k < S; ++k) {
+            SpPeer& q = sp_peers[(size_t)k - 1];
+            hipStream_t s = peer_runs[q.pr].st;
+            const int s0 = bnd[k], n = bnd[k + 1] - s0, lo = s0 - SP_HALO;
+            auto W = [&](const char* nm) -> const void* { return q.w.at(pa + nm); };
+            auto TI = [&](const char* nm) -> const TInfo& { return ti(pa + nm); };
+            HCK(hipSetDevice(q.dev));
+            HCK(hipStreamWaitEvent(s, q.ev_in, 0));
+            const __half* xs = q.in_h + (size_t)SP_HALO * HID;  // the slice's own rows
+            const TInfo& tqa = TI(".q_a_proj.weight");
+            linear_h(s, tqa.fmt, W(".q_a_proj.weight"), (int)tqa.rows(), (int)tqa.cols(), xs, q.f1, n);
+            hipLaunchKernelGGL(k_rms_rows, dim3(n), dim3(256), 0, s, q.f1, (const float*)W(".q_a_layernorm.weight"), (float*)nullptr, q.qr, c.q_lora, c.rms_eps);
+            const TInfo& tqb = TI(".q_b_proj.weight");
+            linear_h(s, tqb.fmt, W(".q_b_proj.weight"), (int)tqb.rows(), (int)tqb.cols(), q.qr, q.f2, n);
+            const TInfo& tkv = TI(".kv_a_proj_with_mqa.weight");
+            linear_h(s, tkv.fmt, W(".kv_a_proj_with_mqa.weight"), (int)tkv.rows(), (int)tkv.cols(), q.in_h, q.kva, n + SP_HALO);
+            mla_write_kv(s, q.kva, (const float*)W(".kv_a_layernorm.weight"), q.cache, q.R, n + SP_HALO, p0 + lo, q.R, th, c.rms_eps, TreePos{}, kv_q8);
+            dequant_kvb(s, TI(".kv_b_proj.weight").fmt, (const uint8_t*)W(".kv_b_proj.weight"), q.wk, q.wv, NH);
+            mla_prep_q_t(s, q.f2, q.wk, q.qa, n, NH, p0 + s0, th);
+            const TInfo& tg = TI(".linear_gate.weight");
+            linear_h(s, tg.fmt, W(".linear_gate.weight"), (int)tg.rows(), (int)tg.cols(), xs, q.gate, n);
+            MlaAttnArgs a;
+            a.M = n;
+            a.NH = NH;
+            a.p0 = p0 + s0;
+            a.p0_dev = nullptr;
+            a.mode = MLA_WINDOW;
+            a.window = c.window;
+            a.ring = q.R;
+            a.cache_slots = q.R;
+            a.kv_q8 = kv_q8;
+            mla_attention(s, q.qa, q.cache, (const float*)W(".learnable_sink_param"), q.wv, q.gate, q.o, q.ctx, a, q.mws, q.mws_bytes);
+            const TInfo& to = TI(".o_proj.weight");
+            linear_h(s, to.fmt, W(".o_proj.weight"), (int)to.rows(), (int)to.cols(), q.o, q.out, n);
+            HCK(hipMemcpyPeerAsync(q.d_out0, g.primary_gpu, q.out, q.dev, (size_t)n * HID * 4, s));
+            // the slice's KV rows (local slots pos % R, possibly wrapping) -> GPU 0's staging, in position order
+            const size_t rb = mla_cache_bytes(1, kv_q8);
+            const int P = p0 + s0, sl = P % q.R, first = std::min(n, q.R - sl);
+            HCK(hipMemcpyPeerAsync(q.d_kv0, g.primary_gpu, (const uint8_t*)q.cache + (size_t)sl * rb, q.dev, (size_t)first * rb, s));
+            if (first < n) HCK(hipMemcpyPeerAsync(q.d_kv0 + (size_t)first * rb, g.primary_gpu, q.cache, q.dev, (size_t)(n - first) * rb, s));
+            HCK(hipEventRecord(q.ev_done, s));
+        }
+        HCK(hipSetDevice(g.primary_gpu));
+        ++sp_chunks;
+    }
+    // after GPU 0's own slice: wait for the peers and put their o_proj rows into F1 and their KV rows into the ring
+    void sp_gather(int il, int p0, int S, const int (&bnd)[8]) {
+        const size_t rb = mla_cache_bytes(1, kv_q8);
+        for (int k = 1; k < S; ++k) {
+            SpPeer& q = sp_peers[(size_t)k - 1];
+            const int s0 = bnd[k], n = bnd[k + 1] - s0;
+            HCK(hipStreamWaitEvent(st, q.ev_done, 0));
+            const size_t nu = (size_t)n * HID * 4 / 16;
+            hipLaunchKernelGGL(k_sp_copy_u4, dim3((unsigned)std::min<size_t>((nu + 255) / 256, 2048)), dim3(256), 0, st, (const uint4*)q.d_out0, (uint4*)(F1 + (size_t)s0 * HID), nu);
+            hipLaunchKernelGGL(k_sp_kv_rows, dim3(n), dim3(64), 0, st, (const uint4*)q.d_kv0, (uint8_t*)kcache[il], n, p0 + s0, ring, (int)(rb / 16));
+        }
+    }
+
+    void attention_layer(int il, int p0, int T_in, const TreeSpec* tree = nullptr) {
+        int T = T_in;  // rows GPU 0 runs through the attention block (slice 0 under HY4_PF_SP)
         const std::string pa = L(il) + ".self_attn";
         const int NH = heads(il);
         const bool swa = c.is_swa[il];
@@ -2365,6 +2627,12 @@ public:
         const float* hsc = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_scale");
         const float* hbs = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_base");
         { PS _q(this, "hc_mix"); hc_pre(x, hfn, hsc, hbs, (const float*)tw(L(il) + ".input_layernorm.weight"), 8, T, cur_h, (float*)nullptr); }
+        int sp_b[8];
+        const int sp_S = T > 8 ? sp_split(il, T, is_tree, sp_b) : 1;
+        if (sp_S > 1) {
+            sp_launch(il, p0, sp_S, sp_b);
+            T = sp_b[1];
+        }
         // q + kv_a + linear_gate: fuse into ONE LinMulti launch on decode/verify (T <= 8) when formats match
         const bool fused_attn = lm_ok_m(T) && il < (int)lm_attn.size() && lm_attn[il].d_jobs != nullptr;
         const float* kv_a_out = fused_attn ? (F1 + 8192) : F1;
@@ -2460,6 +2728,11 @@ public:
         }
         lin(pa + ".o_proj.weight", o_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][3072]
         if (dump && il == dump_layer) maybe_dump("in_oproj", T, HID, F1);
+        if (sp_S > 1) {
+            PS _q(this, "sp_gather");
+            sp_gather(il, p0, sp_S, sp_b);
+            T = T_in;
+        }
         { PS _q(this, "o_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F1, (const float*)nullptr, (const float*)tw(pa + ".post_proj_norm.weight"), x, post, c.rms_eps); }
     }
 

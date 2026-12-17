@@ -264,9 +264,12 @@ struct PqScratch {
     uint8_t* buf = nullptr;
     size_t cap = 0;
 };
+// one scratch per device: the peers run dense GEMMs too (HY4_PF_SP), and a scratch on another card would be read over PCIe
 inline PqScratch& pq_scratch_ref() {
-    static PqScratch s;
-    return s;
+    static PqScratch s[16];
+    int d = 0;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 16) d = 0;
+    return s[d];
 }
 inline bool pq_scratch_reserve(size_t bytes) {
     PqScratch& s = pq_scratch_ref();
