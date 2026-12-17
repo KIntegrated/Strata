@@ -156,10 +156,11 @@ public:
     }
 
     // Park the live sequence (Runner's buffers, primary device) into a free/LRU set on its own card.
-    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd) {
+    // keep: a set that must not be evicted (the one the caller restores next), -1 = none
+    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd, int keep = -1) {
         if (!on || fwd <= 0 || (int)tok.size() < fwd) return false;
         if (fwd > max_set_tok) return false;
-        VramSlot* s = take_slot();
+        VramSlot* s = take_slot(keep);
         if (!s) return false;
         HCK(hipDeviceSynchronize());
         for (int l = 0; l < nl_; ++l) {
@@ -203,11 +204,13 @@ public:
     int parked() const { int n = 0; for (const VramSlot& s : sets_) n += s.used ? 1 : 0; return n; }
 
 private:
-    VramSlot* take_slot() {
+    VramSlot* take_slot(int keep = -1) {
         VramSlot* best = nullptr;
-        for (VramSlot& s : sets_)
+        for (VramSlot& s : sets_) {
+            if (&s - sets_.data() == keep) continue;
             if (!s.used) return &s;
-            else if (!best || s.used_at < best->used_at) best = &s;
+            if (!best || s.used_at < best->used_at) best = &s;
+        }
         if (best) fprintf(stderr, "[convcache-vram] evicting set %d (%d tokens)\n", best - sets_.data(), best->ntok);
         return best;
     }

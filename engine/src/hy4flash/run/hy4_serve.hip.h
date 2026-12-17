@@ -563,15 +563,21 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
-        // Restore BEFORE parking the outgoing sequence: the park's LRU eviction must never evict the set we are about
-        // to restore (with N sets and a ping-pong over N+1 conversations, the target is exactly the LRU one at that
-        // moment - parking first turned every switch back into an SSD restore or a full prefill).
+        // A restore overwrites the live KV, so the outgoing live sequence is parked FIRST (VRAM and SSD), and the VRAM park never
+        // evicts the set about to be restored (keep = pv.ent: with N sets and a ping-pong over N+1 conversations that set is exactly
+        // the LRU one). The old order (restore, then park) protected that set but lost the outgoing conversation: the restore
+        // cleared `dirty`, so with two alternating conversations the second was never parked and read its whole prompt every turn.
         // A VRAM set that does not reach past the resident start must not be restored at all: restore() overwrites the live KV
         // (all of the SWA ring and the leading rows), and falling through to the resident start afterwards ran the prompt on
         // that mixed state. The pick still counts for parking below (a returning conversation that is already live is not parked
         // again), and a start taken from the prompt-end ring checkpoint always gets its ring back (it was skipped whenever a
         // VRAM pick existed).
         const bool pv_use = pv.ent >= 0 && pv.start > start;
+        if (dirty && live_pics.empty() && (pv_use || pk.ent >= 0)) {
+            if (ccv.on && fwd >= 1024) ccv.park(r, tok, fwd, pv_use ? pv.ent : -1);
+            if (cc.on && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
+            dirty = false;
+        }
         if (pv_use) {                                     // the VRAM slot wins over the SSD tier: no disk round trip
             int vs = 0;
             if (ccv.restore(r, pv, vs) && vs > start) {
@@ -579,6 +585,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 from_ck = false;
                 dirty = false;
                 how = "vram";
+                if (pk.ent >= 0 && pk.start <= start + 256) pk = ConvCache::Pick();  // the SSD copy would add nothing (it ran too: ~170 ms)
             } else {
                 fprintf(stderr, "[convcache-vram] restore failed; falling through\n");
             }
