@@ -599,9 +599,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // the prompt-end ring checkpoint goes back only after the parks: they save the live ring as the ring at fwd (restoring it
         // first parked the checkpoint's ring under fwd, in VRAM and in the SSD file)
         if (from_ck) cc.restore_checkpoint(r);
+        if (pk.ent >= 0) {  // the parks above erase superseded / evicted entries: pick again from what is on disk now
+            pk = cc.best(q.ids);
+            if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
+        }
         if (pk.ent >= 0) {                                // SSD tier: only when no VRAM slot hit
             std::string cerr;
-            if (cc.restore(r, pk, cerr)) {
+            // after a VRAM restore rows [0, start) are live and equal: read only the ring set and the rows past them
+            if (cc.restore(r, pk, cerr, strcmp(how, "vram") == 0 ? start : 0)) {
                 start = pk.start;
                 from_ck = false;
                 how = "ssd";
@@ -638,6 +643,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (start > 0) proto("RESUME %d", start);
         std::mt19937_64 rng(q.s.seed ? q.s.seed : std::random_device{}());
         const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
+        const EngramStats es_req = r.engram_ready ? r.eio.stats() : EngramStats();
         int done = start;
         bool cancelled = false, failed = false;
         bool nf_retried = false, nf_retry_ok_logged = false;
@@ -779,6 +785,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
             continue;
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
+        if (r.engram_ready && T0 - start >= 64) {  // the prompt's Engram fetches: how much the LRU / seed saved and what the disk cost
+            const EngramStats e1 = r.eio.stats();
+            const double lk = std::max(1.0, (double)(e1.lookups - es_req.lookups));
+            fprintf(stderr, "[engram] request %ld: %d prompt tokens read in %.0f ms; %llu lookups, %.1f %% LRU + %.1f %% seed hits, %llu page reads, io %.2f s\n",
+                    (long)n_req, T0 - start, prompt_ms, (unsigned long long)(e1.lookups - es_req.lookups), 100.0 * (e1.lru_hits - es_req.lru_hits) / lk,
+                    100.0 * (e1.seed_hits - es_req.seed_hits) / lk, (unsigned long long)(e1.page_reads - es_req.page_reads), e1.io_seconds - es_req.io_seconds);
+        }
         int made = 0;
         const char* finish = "length";
         const double t1 = now_s();
