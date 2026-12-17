@@ -2058,7 +2058,7 @@ public:
         }
         return T;
     }
-    double t_engram_wait = 0, t_eng_issue = 0, t_eng_prep = 0;
+    double t_engram_wait = 0, t_eng_issue = 0, t_eng_prep = 0, t_eng_rest = 0;  // t_eng_rest: host wait for Engram modules 1..3 (T <= 8 steps)
     int n_eng_dec = 0;
 
     void ep_alloc() {
@@ -3858,7 +3858,9 @@ public:
                 if (!engram_prep(tok_all, p0, T, err, tree)) return false;
                 t_eng_prep += now_s() - tq; ++n_eng_dec;
                 HCK(hipGraphLaunch(ent->g_l1_10, st));
+                const double tr = now_s();
                 if (!engram_prep_rest(err)) return false;
+                t_eng_rest += now_s() - tr;
                 HCK(hipGraphLaunch(ent->g_l11_41, st));
             }
         } else if (!hyb && split_experts) {

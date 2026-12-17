@@ -1146,6 +1146,12 @@ int main(int argc, char** argv) {
         }
         printf("generated ids: %s\n", gen_ids.c_str());
         fprintf(stderr, "[decode] %d tokens in %.2f s = %.2f tok/s (spec dfly2, finish %s)\n", made, td, made / td, finish.c_str());
+        if (r.n_eng_dec && r.engram_ready) {
+            const EngramStats e1 = r.eio.stats();
+            const double n = r.n_eng_dec;
+            fprintf(stderr, "[decode] engram per forward (%d forwards): %.1f pages, fetch %.3f ms; host wait layer 1 %.3f ms, layer 11 %.3f ms\n", r.n_eng_dec,
+                    (e1.page_reads - es0.page_reads) / n, (e1.fetch_seconds - es0.fetch_seconds) * 1000 / n, r.t_eng_prep * 1000 / n, r.t_eng_rest * 1000 / n);
+        }
         sp.report(stderr, td * 1000.0);
         r.pacc_report("spec total (all steps)", 1);
         std::ofstream f(out_dir + "/gen_ids.txt");
@@ -1228,7 +1234,7 @@ int main(int argc, char** argv) {
             if (!sl.empty()) fprintf(stderr, "[decode] slow steps (index:ms):%s\n", sl.c_str());
         }
         if (r.n_eng_dec && r.engram_ready) { const EngramStats e1 = r.eio.stats(); const double n = r.n_eng_dec; fprintf(stderr, "[decode] engram io per step: %.1f pages, page-read wall %.3f ms, whole fetch %.3f ms, lookups %.0f (seed+lru hits %.0f)\n", (e1.page_reads - es0.page_reads) / n, (e1.io_seconds - es0.io_seconds) * 1000 / n, (e1.fetch_seconds - es0.fetch_seconds) * 1000 / n, (e1.lookups - es0.lookups) / n, (e1.seed_hits + e1.lru_hits - es0.seed_hits - es0.lru_hits) / n); }
-        if (r.n_eng_dec) fprintf(stderr, "[decode] engram per step: prefetch issue %.3f ms, host wait+upload at layer 1 %.3f ms\n", r.t_eng_issue * 1000 / r.n_eng_dec, r.t_eng_prep * 1000 / r.n_eng_dec);
+        if (r.n_eng_dec) fprintf(stderr, "[decode] engram per step: prefetch issue %.3f ms, host wait+upload at layer 1 %.3f ms, layer 11 %.3f ms\n", r.t_eng_issue * 1000 / r.n_eng_dec, r.t_eng_prep * 1000 / r.n_eng_dec, r.t_eng_rest * 1000 / r.n_eng_dec);
         if (r.hyb) fprintf(stderr, "[hybrid] decode: host waited %.2f ms per step for the CPU experts after queueing the GPU work\n", (r.t_cpu_wait - cpu_wait0) * 1000 / std::max<size_t>(times.size(), 1));
         if (r.vcache_nslots > 1 && (r.vc_hits + r.vc_misses) > 0) {
             const uint64_t tot_p = r.vc_hits + r.vc_misses;
